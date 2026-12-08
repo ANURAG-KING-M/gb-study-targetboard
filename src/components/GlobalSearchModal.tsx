@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Search, X, Video, FileText, ArrowRight, Sparkles, Folder } from 'lucide-react';
-import { Course, SearchIndexItem, LectureVideo, LecturePdf } from '../types';
+import { Search, Video, FileText, ArrowRight, Folder } from 'lucide-react';
+import { Course, SearchIndexItem } from '../types';
 
 interface GlobalSearchModalProps {
   isOpen: boolean;
@@ -35,13 +35,12 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     } else {
       setQuery('');
     }
-  }, [isOpen]);
+  }, [isOpen, searchIndex.length]);
 
   if (!isOpen) return null;
 
   const cleanQuery = query.trim().toLowerCase();
 
-  // Filter courses
   const matchedCourses = cleanQuery
     ? courses.filter(c =>
         c.name.toLowerCase().includes(cleanQuery) ||
@@ -49,7 +48,6 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       )
     : courses.slice(0, 6);
 
-  // Filter lectures across courses
   const matchedLectures: Array<{
     course: Course;
     title: string;
@@ -61,7 +59,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   if (cleanQuery && searchIndex.length > 0) {
     for (const item of searchIndex) {
       if (matchedLectures.length >= 20) break;
-      const courseObj = courses.find(c => c.id === item.id) || (item as any);
+      const courseObj = courses.find(c => c.id === item.id) || (item as unknown as Course);
       if (item.sampleLectures) {
         for (const lec of item.sampleLectures) {
           if (lec.title.toLowerCase().includes(cleanQuery)) {
@@ -80,36 +78,37 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   }
 
   return (
-    <div 
-      className="fixed inset-0 z-50 flex items-start justify-center pt-12 sm:pt-20 px-3 sm:px-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-150"
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center pt-10 sm:pt-16 px-3 sm:px-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-150"
       onClick={onClose}
     >
-      <div 
-        className="w-full max-w-2xl bg-[#140a1b] rounded-2xl border-2 border-pink-500/40 shadow-2xl shadow-pink-600/30 overflow-hidden flex flex-col max-h-[80vh]"
+      <div
+        className="w-full max-w-2xl bg-[#09090b] rounded-2xl border border-white/15 shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input Bar */}
-        <div className="p-3.5 sm:p-4 bg-[#1b0d24] border-b border-pink-500/25 flex items-center gap-3">
-          <Search className="w-5 h-5 text-pink-400 shrink-0" />
+        <div className="p-3.5 sm:p-4 bg-[#0d0d10] border-b border-white/10 flex items-center gap-3">
+          <Search className="w-5 h-5 text-zinc-400 shrink-0" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search batches, 10th matric, 12th science, urdu, physics..."
-            className="w-full bg-transparent text-white placeholder-pink-300/50 text-sm sm:text-base focus:outline-none"
+            placeholder="Search batches, 10th matric, 12th science, physics..."
+            className="w-full bg-transparent text-white placeholder-zinc-500 text-sm sm:text-base focus:outline-none"
           />
           {query && (
             <button
               onClick={() => setQuery('')}
-              className="p-1 rounded-lg text-pink-400 hover:text-white"
+              className="p-1 rounded-lg text-zinc-400 hover:text-white cursor-pointer"
+              aria-label="Clear"
             >
               ✕
             </button>
           )}
           <button
             onClick={onClose}
-            className="p-1.5 rounded-xl bg-pink-950/60 hover:bg-pink-900 text-pink-300 hover:text-white border border-pink-500/30 transition text-xs"
+            className="px-2.5 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border border-white/10 transition text-xs font-mono cursor-pointer"
           >
             ESC
           </button>
@@ -117,20 +116,19 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
         {/* Results List */}
         <div className="p-4 overflow-y-auto space-y-5 flex-1">
-          {/* Matched Batches Section */}
           <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-pink-400 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5" />
-                Batches & Courses ({matchedCourses.length})
+            <div className="flex items-center justify-between mb-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                <Folder className="w-3.5 h-3.5" />
+                <span>Batches ({matchedCourses.length})</span>
               </span>
               {!cleanQuery && (
-                <span className="text-[10px] text-pink-300/60">Featured Batches</span>
+                <span className="text-[11px] text-zinc-500">Featured Batches</span>
               )}
             </div>
 
             {matchedCourses.length > 0 ? (
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 {matchedCourses.map(c => (
                   <div
                     key={c.id}
@@ -138,51 +136,46 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
                       onSelectCourse(c);
                       onClose();
                     }}
-                    className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-pink-950/20 hover:bg-pink-950/70 border border-pink-500/15 hover:border-pink-500/40 transition cursor-pointer group"
+                    className="oled-row flex items-center justify-between gap-3 p-2.5 rounded-xl cursor-pointer group"
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <img
-                        src={c.thumbnail || 'https://i.ibb.co/0R7qc34v/1093.jpg'}
+                        src={c.thumbnail || 'https://i.ibb.co/GfN6H9cB/IMG-20261128-091909-354.jpg'}
                         alt={c.name}
-                        className="w-10 h-10 rounded-lg object-cover border border-pink-500/30 shrink-0"
+                        className="w-11 h-11 rounded-lg object-cover border border-white/10 shrink-0"
                         onError={(e) => {
-                          (e.target as HTMLImageElement).src = 'https://i.ibb.co/0R7qc34v/1093.jpg';
+                          (e.target as HTMLImageElement).src = 'https://i.ibb.co/GfN6H9cB/IMG-20261128-091909-354.jpg';
                         }}
                       />
                       <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-bold text-white group-hover:text-pink-300 transition truncate">
+                        <p className="text-xs sm:text-sm font-semibold text-white truncate">
                           {c.name}
                         </p>
-                        <div className="flex items-center gap-2 text-[10px] text-pink-300/70">
-                          <span className="text-pink-400 font-semibold">{c.group || 'Batch'}</span>
-                          <span>•</span>
-                          <span>{c.total_videos || 0} Lectures</span>
-                          <span>•</span>
-                          <span>{c.total_pdfs || 0} Notes</span>
-                        </div>
+                        <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                          {c.group ? `${c.group} · ` : ''}{c.total_videos || 0} videos · {c.total_pdfs || 0} notes
+                        </p>
                       </div>
                     </div>
-                    <ArrowRight className="w-4 h-4 text-pink-400 group-hover:translate-x-1 transition-transform shrink-0" />
+                    <ArrowRight className="w-4 h-4 text-zinc-500 group-hover:text-white group-hover:translate-x-0.5 transition shrink-0" />
                   </div>
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-pink-300/60 italic py-2">No batches found matching "{query}"</p>
+              <p className="text-xs text-zinc-500 py-2">No batches found matching "{query}"</p>
             )}
           </div>
 
-          {/* Matched Lectures & Notes Section */}
           {cleanQuery && (
             <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-pink-400 flex items-center gap-1.5">
-                  <Video className="w-3.5 h-3.5" />
-                  Lectures & Topic Search ({matchedLectures.length})
+              <div className="flex items-center justify-between mb-2.5">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300 flex items-center gap-1.5">
+                  <Video className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Lectures & Notes ({matchedLectures.length})</span>
                 </span>
               </div>
 
               {matchedLectures.length > 0 ? (
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   {matchedLectures.map((lec, idx) => (
                     <div
                       key={idx}
@@ -194,47 +187,48 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
                           onViewPdfNote(lec.course, { title: lec.title }, idx + 1);
                         }
                       }}
-                      className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-pink-950/20 hover:bg-pink-950/70 border border-pink-500/15 hover:border-pink-500/40 transition cursor-pointer group"
+                      className="oled-row flex items-center justify-between gap-3 p-2.5 rounded-xl cursor-pointer"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className={`p-1.5 rounded-lg shrink-0 ${
-                          lec.type === 'video' ? 'bg-pink-600/30 text-pink-300' : 'bg-emerald-500/20 text-emerald-300'
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                          lec.type === 'video'
+                            ? 'bg-zinc-900 border border-white/10 text-amber-400'
+                            : 'bg-emerald-950/60 border border-emerald-500/30 text-emerald-400'
                         }`}>
                           {lec.type === 'video' ? <Video className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />}
                         </div>
                         <div className="min-w-0">
-                          <p className="text-xs sm:text-sm font-semibold text-white group-hover:text-pink-300 transition truncate">
+                          <p className="text-xs sm:text-sm font-medium text-white truncate">
                             {lec.title}
                           </p>
-                          <p className="text-[10px] text-pink-300/70 truncate">
-                            {lec.course.name} {lec.path ? `• ${lec.path}` : ''}
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            {lec.course.name} {lec.path ? `· ${lec.path}` : ''}
                           </p>
                         </div>
                       </div>
 
-                      <span className={`text-[10px] font-bold px-2.5 py-1 rounded-md uppercase shrink-0 ${
+                      <span className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg shrink-0 ${
                         lec.type === 'video'
-                          ? 'bg-pink-600 text-white shadow-sm'
-                          : 'bg-emerald-600 text-white shadow-sm'
+                          ? 'bg-white text-black'
+                          : 'bg-zinc-900 border border-white/15 text-zinc-200'
                       }`}>
-                        {lec.type === 'video' ? 'Play' : 'Notes'}
+                        {lec.type === 'video' ? 'Play' : 'Read'}
                       </span>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="text-xs text-pink-300/60 italic py-2">
-                  No individual lectures matched "{query}". Check batch names above!
+                <p className="text-xs text-zinc-500 py-2">
+                  No individual lectures matched "{query}".
                 </p>
               )}
             </div>
           )}
         </div>
 
-        {/* Footer info */}
-        <div className="px-4 py-2.5 bg-[#170a20] border-t border-pink-500/20 flex items-center justify-between text-[11px] text-pink-400/80">
-          <span>Search in all 29 GB STUDY Batches</span>
-          <span className="hidden sm:inline">Use ↑ ↓ and Enter to navigate</span>
+        <div className="px-4 py-2.5 bg-[#0d0d10] border-t border-white/10 flex items-center justify-between text-[11px] text-zinc-500">
+          <span>Search across {courses.length} L2R STUDY Batches</span>
+          <span className="hidden sm:inline">Press ESC to close</span>
         </div>
       </div>
     </div>

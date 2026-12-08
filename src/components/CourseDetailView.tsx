@@ -1,23 +1,26 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  ArrowLeft, 
-  Folder, 
-  ChevronRight, 
-  Video, 
-  FileText, 
-  Play, 
-  Heart, 
-  Send, 
-  Users, 
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  ArrowLeft,
+  Folder,
+  ChevronRight,
+  Video,
+  FileText,
+  Play,
+  Heart,
+  Send,
   Search,
   BookOpen,
-  FolderOpen,
   X,
   ChevronLeft,
-  CheckCircle2,
   Volume2,
   Maximize2,
-  ExternalLink
+  AlertCircle,
+  RefreshCw,
+  ShieldCheck,
+  Radio,
+  Award,
+  ExternalLink,
+  RotateCw
 } from 'lucide-react';
 import { Course, CourseDetailResponse, TreeNode, LectureVideo, LecturePdf, ActiveVideoState } from '../types';
 
@@ -25,6 +28,8 @@ interface CourseDetailViewProps {
   course: Course;
   detailData: CourseDetailResponse | null;
   loading: boolean;
+  detailError?: string;
+  onRetryDetail?: () => void;
   onBack: () => void;
   isSaved: boolean;
   onToggleSave: (course: Course) => void;
@@ -36,14 +41,53 @@ interface CourseDetailViewProps {
   onExpandVideoModal?: () => void;
   onNextLecture?: () => void;
   onPrevLecture?: () => void;
+  onRetryVideo?: () => void;
+  onOpenLogin?: () => void;
   hasNext?: boolean;
   hasPrev?: boolean;
+}
+
+function getRecursiveStats(node: TreeNode): { videos: number; pdfs: number; tests: number; subfolders: number } {
+  let videos = node.videos?.length || 0;
+  let pdfs = node.pdfs?.length || 0;
+  let tests = node.tests?.length || 0;
+  const children = node.children || [];
+  let subfolders = children.length;
+
+  for (const child of children) {
+    const sub = getRecursiveStats(child);
+    videos += sub.videos;
+    pdfs += sub.pdfs;
+    tests += sub.tests;
+    subfolders += sub.subfolders;
+  }
+
+  return { videos, pdfs, tests, subfolders };
+}
+
+function formatFolderSubtitle(node: TreeNode): string {
+  const stats = getRecursiveStats(node);
+  const parts: string[] = [];
+  if (stats.videos > 0) parts.push(`${stats.videos} videos`);
+  if (stats.pdfs > 0) parts.push(`${stats.pdfs} notes`);
+  if (parts.length === 0 && (node.children?.length || 0) > 0) {
+    parts.push(`${node.children!.length} folders`);
+  }
+  if (parts.length === 0 && node.total_items) {
+    parts.push(`${node.total_items} items`);
+  }
+  if (parts.length === 0) {
+    parts.push('Open folder');
+  }
+  return parts.join(' • ');
 }
 
 export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   course,
   detailData,
   loading,
+  detailError,
+  onRetryDetail,
   onBack,
   isSaved,
   onToggleSave,
@@ -55,18 +99,27 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   onExpandVideoModal,
   onNextLecture,
   onPrevLecture,
+  onRetryVideo,
+  onOpenLogin,
   hasNext,
   hasPrev
 }) => {
-  // Folder expansion state (set of opened folder IDs)
-  const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({});
-  // Active tab per folder: 'videos' | 'pdfs'
-  const [folderTabs, setFolderTabs] = useState<Record<string, 'videos' | 'pdfs'>>({});
-  // Local search filter inside current course
+  const [sectionTab, setSectionTab] = useState<'live' | 'content' | 'test'>('content');
+  const [folderPathIds, setFolderPathIds] = useState<string[]>([]);
+  const [mediaTab, setMediaTab] = useState<'videos' | 'pdfs'>('videos');
   const [localSearch, setLocalSearch] = useState<string>('');
+  const [iframeError, setIframeError] = useState<boolean>(false);
 
-  // Auto-scroll smoothly to video player when lecture starts
+  // Reset folder drill-down when switching batches
   useEffect(() => {
+    setFolderPathIds([]);
+    setSectionTab('content');
+    setLocalSearch('');
+  }, [course.id]);
+
+  // Auto-scroll smoothly to inline video player when lecture starts
+  useEffect(() => {
+    setIframeError(false);
     if (activeVideo && activeVideo.assetId) {
       setTimeout(() => {
         const el = document.getElementById('active-video-player');
@@ -75,526 +128,849 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         }
       }, 50);
     }
-  }, [activeVideo?.assetId]);
+  }, [activeVideo?.assetId, activeVideo?.embedUrl, activeVideo?.error]);
 
-  const toggleFolder = (folderId: string) => {
-    setOpenFolders(prev => ({
-      ...prev,
-      [folderId]: !prev[folderId]
-    }));
+  const tree = detailData?.tree || [];
+
+  // Resolve current breadcrumb path nodes from tree
+  const pathNodes = useMemo(() => {
+    const resolved: TreeNode[] = [];
+    let currentList = tree;
+    for (const id of folderPathIds) {
+      const found = currentList.find((n) => n.id === id);
+      if (!found) break;
+      resolved.push(found);
+      currentList = found.children || [];
+    }
+    return resolved;
+  }, [tree, folderPathIds]);
+
+  const currentFolder = pathNodes.length > 0 ? pathNodes[pathNodes.length - 1] : null;
+  const visibleSubfolders = currentFolder ? currentFolder.children || [] : tree;
+  const currentVideos = currentFolder?.videos || [];
+  const currentPdfs = currentFolder?.pdfs || [];
+
+  // Auto-select Videos or Notes tab depending on what exists in the opened folder
+  useEffect(() => {
+    if (currentVideos.length > 0) {
+      setMediaTab('videos');
+    } else if (currentPdfs.length > 0) {
+      setMediaTab('pdfs');
+    }
+  }, [currentFolder?.id, currentVideos.length, currentPdfs.length]);
+
+  // Flatten live lectures and tests across the batch tree for Live / Test tabs
+  const { liveLectures, allTests, searchResults } = useMemo(() => {
+    const lives: Array<{ video: LectureVideo; chapter: string }> = [];
+    const tests: Array<{ test: any; chapter: string }> = [];
+    const matchedFolders: Array<{ node: TreeNode; pathIds: string[]; pathLabel: string }> = [];
+    const matchedVideos: Array<{ video: LectureVideo; chapter: string }> = [];
+    const matchedPdfs: Array<{ pdf: LecturePdf; chapter: string }> = [];
+
+    const q = localSearch.trim().toLowerCase();
+
+    function walk(nodes: TreeNode[], ancestorIds: string[], ancestorNames: string[]) {
+      for (const node of nodes) {
+        const nextIds = [...ancestorIds, node.id];
+        const nextNames = [...ancestorNames, node.name];
+        const chapterLabel = nextNames.join(' › ');
+
+        if (q && node.name.toLowerCase().includes(q)) {
+          matchedFolders.push({ node, pathIds: nextIds, pathLabel: chapterLabel });
+        }
+
+        for (const v of node.videos || []) {
+          if (/\blive\b|लाइव/i.test(v.title)) {
+            lives.push({ video: v, chapter: chapterLabel });
+          }
+          if (q && v.title.toLowerCase().includes(q)) {
+            matchedVideos.push({ video: v, chapter: chapterLabel });
+          }
+        }
+
+        for (const p of node.pdfs || []) {
+          if (q && p.title.toLowerCase().includes(q)) {
+            matchedPdfs.push({ pdf: p, chapter: chapterLabel });
+          }
+        }
+
+        for (const t of node.tests || []) {
+          tests.push({ test: t, chapter: chapterLabel });
+        }
+
+        if (node.children && node.children.length > 0) {
+          walk(node.children, nextIds, nextNames);
+        }
+      }
+    }
+
+    walk(tree, [], []);
+    return {
+      liveLectures: lives,
+      allTests: tests,
+      searchResults: { matchedFolders, matchedVideos, matchedPdfs }
+    };
+  }, [tree, localSearch]);
+
+  const handleOpenFolder = (node: TreeNode) => {
+    setFolderPathIds((prev) => [...prev, node.id]);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const setTab = (folderId: string, tab: 'videos' | 'pdfs') => {
-    setFolderTabs(prev => ({
-      ...prev,
-      [folderId]: tab
-    }));
+  const handleBreadcrumbClick = (depthIndex: number) => {
+    if (depthIndex < 0) {
+      setFolderPathIds([]);
+    } else {
+      setFolderPathIds((prev) => prev.slice(0, depthIndex + 1));
+    }
   };
 
-  const thumbnail = course.thumbnail || 'https://i.ibb.co/0R7qc34v/1093.jpg';
+  const currentChapterTitle = pathNodes.map((n) => n.name).join(' > ') || course.name;
 
-  // Recursive renderer for tree folders
-  const renderFolderNode = (node: TreeNode, depth = 0, parentName = '') => {
-    const hasVideos = Boolean(node.videos && node.videos.length > 0);
-    const hasPdfs = Boolean(node.pdfs && node.pdfs.length > 0);
-    const hasChildren = Boolean(node.children && node.children.length > 0);
-    const totalVideos = node.videos?.length || 0;
-    const totalPdfs = node.pdfs?.length || 0;
-    const totalItems = (node.children?.length || 0) + totalVideos + totalPdfs;
+  return (
+    <div className="min-h-screen bg-black text-zinc-100 pb-12">
+      {/* Compact Sticky Batch Header matching Screenshot 1 */}
+      <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/10">
+        <div className="max-w-5xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              onClick={() => {
+                if (folderPathIds.length > 0 && sectionTab === 'content' && !localSearch) {
+                  setFolderPathIds((prev) => prev.slice(0, -1));
+                } else {
+                  onBack();
+                }
+              }}
+              className="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded-xl text-white hover:bg-zinc-900 transition cursor-pointer shrink-0"
+              title={folderPathIds.length > 0 ? 'Go Back' : 'Back to All Batches'}
+              aria-label="Back"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
 
-    const isOpen = openFolders[node.id] ?? (depth === 0);
-    const activeTab = folderTabs[node.id] || (hasVideos ? 'videos' : 'pdfs');
-
-    // Filter videos and pdfs by local search if search text is present
-    const filteredVideos = (node.videos || []).filter(v => 
-      !localSearch || v.title.toLowerCase().includes(localSearch.toLowerCase())
-    );
-    const filteredPdfs = (node.pdfs || []).filter(p => 
-      !localSearch || p.title.toLowerCase().includes(localSearch.toLowerCase())
-    );
-    const filteredChildren = (node.children || []).filter(c => {
-      if (!localSearch) return true;
-      const matchName = c.name.toLowerCase().includes(localSearch.toLowerCase());
-      const matchSub = (c.videos || []).some(v => v.title.toLowerCase().includes(localSearch.toLowerCase())) ||
-                       (c.pdfs || []).some(p => p.title.toLowerCase().includes(localSearch.toLowerCase()));
-      return matchName || matchSub;
-    });
-
-    const isMatch = !localSearch || 
-                    node.name.toLowerCase().includes(localSearch.toLowerCase()) || 
-                    filteredVideos.length > 0 || 
-                    filteredPdfs.length > 0 || 
-                    filteredChildren.length > 0;
-
-    if (!isMatch) return null;
-
-    return (
-      <div 
-        key={node.id} 
-        className="mb-3 rounded-2xl overflow-hidden border border-pink-500/20 bg-[#160c1d] transition-all"
-        style={{ marginLeft: `${Math.min(depth * 14, 28)}px` }}
-      >
-        {/* Folder Header Item */}
-        <div
-          onClick={() => toggleFolder(node.id)}
-          className={`p-3.5 sm:p-4 flex items-center justify-between gap-3 cursor-pointer select-none transition ${
-            isOpen 
-              ? 'bg-gradient-to-r from-pink-950/60 to-pink-900/30 text-white border-b border-pink-500/20' 
-              : 'hover:bg-pink-950/40 text-pink-100'
-          }`}
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className={`p-2 rounded-xl shrink-0 transition ${
-              isOpen ? 'bg-pink-600 text-white shadow-md shadow-pink-600/30' : 'bg-pink-950/70 text-pink-400 border border-pink-500/30'
-            }`}>
-              {isOpen ? <FolderOpen className="w-4 h-4" /> : <Folder className="w-4 h-4" />}
-            </div>
-
-            <div className="min-w-0">
-              <h4 className="font-bold text-sm sm:text-base font-heading truncate text-white">
-                {node.name}
-              </h4>
-              <div className="flex items-center gap-2 mt-0.5 text-xs text-pink-300/70">
-                {totalVideos > 0 && (
-                  <span className="flex items-center gap-1">
-                    <Video className="w-3 h-3 text-pink-400" />
-                    {totalVideos} Videos
-                  </span>
-                )}
-                {totalPdfs > 0 && (
-                  <span className="flex items-center gap-1">
-                    <FileText className="w-3 h-3 text-pink-400" />
-                    {totalPdfs} Notes
-                  </span>
-                )}
-                {hasChildren && (
-                  <span className="flex items-center gap-1">
-                    <BookOpen className="w-3 h-3 text-pink-400" />
-                    {node.children?.length} Subfolders
-                  </span>
-                )}
-              </div>
-            </div>
+            <h1 className="text-[15px] sm:text-lg font-semibold text-white font-heading truncate">
+              {currentFolder ? currentFolder.name : course.name}
+            </h1>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-pink-950/80 text-pink-300 border border-pink-500/30">
-              {totalItems} items
-            </span>
-            <ChevronRight className={`w-4 h-4 text-pink-400 transition-transform duration-200 ${isOpen ? 'rotate-90' : ''}`} />
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              onClick={() => onToggleSave(course)}
+              className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl transition cursor-pointer ${
+                isSaved ? 'text-amber-400 hover:bg-zinc-900' : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
+              }`}
+              title={isSaved ? 'Saved Batch' : 'Save Batch'}
+              aria-label="Bookmark Batch"
+            >
+              <Heart className={`w-4 h-4 ${isSaved ? 'fill-amber-400' : ''}`} />
+            </button>
+
+            {onRetryDetail && (
+              <button
+                onClick={onRetryDetail}
+                disabled={loading}
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-zinc-200 hover:bg-zinc-900 transition cursor-pointer disabled:opacity-50"
+                title="Refresh Batch Content"
+                aria-label="Refresh Batch Content"
+              >
+                <RotateCw className={`w-4 h-4 ${loading ? 'animate-spin text-amber-400' : ''}`} />
+              </button>
+            )}
           </div>
         </div>
+      </header>
 
-        {/* Folder Content (Visible when expanded) */}
-        {isOpen && (
-          <div className="p-3 sm:p-4 bg-[#110817] space-y-4">
-            {/* Tab switch for Videos / Notes if this folder has content */}
-            {(hasVideos || hasPdfs) && (
-              <div className="flex items-center gap-2 p-1 rounded-xl bg-pink-950/40 border border-pink-500/20 max-w-sm">
-                {hasVideos && (
-                  <button
-                    onClick={() => setTab(node.id, 'videos')}
-                    className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
-                      activeTab === 'videos'
-                        ? 'btn-pink-gradient text-white shadow-sm shadow-pink-600/40'
-                        : 'text-pink-300 hover:text-white'
-                    }`}
-                  >
-                    <Video className="w-3.5 h-3.5" />
-                    Videos ({totalVideos})
-                  </button>
-                )}
-                {hasPdfs && (
-                  <button
-                    onClick={() => setTab(node.id, 'pdfs')}
-                    className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
-                      activeTab === 'pdfs'
-                        ? 'btn-pink-gradient text-white shadow-sm shadow-pink-600/40'
-                        : 'text-pink-300 hover:text-white'
-                    }`}
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    PDF Notes ({totalPdfs})
-                  </button>
+      <div className="max-w-5xl mx-auto px-3.5 sm:px-6 pt-4 space-y-5">
+        {/* 3-Tab Segmented Switcher: Live | Content | Test */}
+        <div className="bg-[#0a0a0d] border border-white/10 rounded-xl p-1 grid grid-cols-3 gap-1">
+          <button
+            onClick={() => setSectionTab('live')}
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
+              sectionTab === 'live'
+                ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
+            }`}
+          >
+            <Radio className="w-4 h-4 text-rose-400" />
+            <span>Live</span>
+          </button>
+
+          <button
+            onClick={() => setSectionTab('content')}
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
+              sectionTab === 'content'
+                ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
+            }`}
+          >
+            <Folder className="w-4 h-4 text-amber-400" />
+            <span>Content</span>
+          </button>
+
+          <button
+            onClick={() => setSectionTab('test')}
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
+              sectionTab === 'test'
+                ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
+            }`}
+          >
+            <Award className="w-4 h-4 text-sky-400" />
+            <span>Test</span>
+          </button>
+        </div>
+
+        {/* INLINE VIDEO PLAYER (Preserved identically with OLED chrome) */}
+        {activeVideo && activeVideo.assetId && (() => {
+          const rawSrc = (activeVideo.embedUrl || activeVideo.videoUrl || '').trim();
+          const playerSrc =
+            /^https?:\/\//i.test(rawSrc) || (rawSrc.startsWith('/api/') && !rawSrc.startsWith('//'))
+              ? rawSrc
+              : '';
+          const displayError =
+            activeVideo.error ||
+            (iframeError ? 'Unable to load the video stream inside the player. Please retry.' : '');
+
+          return (
+            <div
+              id="active-video-player"
+              className="rounded-2xl overflow-hidden bg-[#09090b] border border-white/15 shadow-2xl scroll-mt-16"
+            >
+              <div className="px-4 py-3 bg-[#0d0d10] border-b border-white/10 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs text-zinc-400">
+                    <span className="font-semibold text-amber-400">
+                      {activeVideo.index ? `Lecture #${activeVideo.index}` : 'Now Playing'}
+                    </span>
+                    <span className="truncate">{activeVideo.courseTitle || course.name}</span>
+                  </div>
+                  <h3 className="text-sm sm:text-base font-semibold text-white font-heading truncate mt-0.5">
+                    {activeVideo.title}
+                  </h3>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onExpandVideoModal && (
+                    <button
+                      onClick={onExpandVideoModal}
+                      className="min-h-[36px] px-3 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                      title="Expand to Theater Player"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      <span>Theater</span>
+                    </button>
+                  )}
+                  {hasPrev && onPrevLecture && (
+                    <button
+                      onClick={onPrevLecture}
+                      className="min-h-[36px] px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1 cursor-pointer transition"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                      <span className="hidden sm:inline">Prev</span>
+                    </button>
+                  )}
+                  {hasNext && onNextLecture && (
+                    <button
+                      onClick={onNextLecture}
+                      className="min-h-[36px] px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1 cursor-pointer transition"
+                    >
+                      <span className="hidden sm:inline">Next</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  )}
+                  {onCloseActiveVideo && (
+                    <button
+                      onClick={onCloseActiveVideo}
+                      className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border border-white/10 cursor-pointer transition"
+                      title="Close Player"
+                      aria-label="Close Player"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="relative aspect-video w-full bg-black flex items-center justify-center overflow-hidden">
+                {activeVideo.loading ? (
+                  <div className="flex flex-col items-center justify-center gap-3 p-6 text-center">
+                    <div className="w-9 h-9 border-2 border-white/20 border-t-amber-400 rounded-full animate-spin" />
+                    <p className="text-sm font-medium text-zinc-200 font-heading">
+                      Loading lecture stream...
+                    </p>
+                    <p className="text-xs text-zinc-500 truncate max-w-xs">
+                      {activeVideo.title}
+                    </p>
+                  </div>
+                ) : displayError || !playerSrc ? (
+                  <div className="flex flex-col items-center justify-center gap-4 p-6 text-center max-w-md mx-auto">
+                    <div className="w-11 h-11 rounded-xl bg-zinc-900 border border-white/10 flex items-center justify-center text-rose-400">
+                      <AlertCircle className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm sm:text-base font-semibold text-white font-heading">
+                        Stream Unavailable
+                      </h4>
+                      <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
+                        {displayError || 'Unable to resolve a playable in-app video stream for this lecture.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2.5">
+                      {activeVideo.requiresAuth && onOpenLogin && (
+                        <button
+                          onClick={onOpenLogin}
+                          className="btn-white-primary py-2 px-4 rounded-xl font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>Sign In with Target Board OTP</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => {
+                          setIframeError(false);
+                          onRetryVideo?.();
+                        }}
+                        className="py-2 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Stream</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <iframe
+                    key={playerSrc}
+                    src={playerSrc}
+                    title={activeVideo.title}
+                    className="w-full h-full border-0"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                    allowFullScreen
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    onError={() => setIframeError(true)}
+                  />
                 )}
               </div>
-            )}
+            </div>
+          );
+        })()}
 
-            {/* Videos List */}
-            {hasVideos && activeTab === 'videos' && (
-              <div className="space-y-2">
-                {filteredVideos.map((video, vIdx) => {
-                  const isCurrent = activeVideo?.assetId === video.asset;
+        {/* LOADING / ERROR STATES */}
+        {loading ? (
+          <div className="p-10 text-center rounded-2xl oled-card space-y-3">
+            <div className="w-8 h-8 border-2 border-white/20 border-t-amber-400 rounded-full animate-spin mx-auto" />
+            <p className="text-zinc-300 font-medium text-sm">Loading batch folders, videos, and notes...</p>
+          </div>
+        ) : detailError ? (
+          <div className="p-8 text-center rounded-2xl oled-card border border-rose-500/30 space-y-3">
+            <AlertCircle className="w-9 h-9 text-rose-400 mx-auto" />
+            <h4 className="text-base font-semibold text-white">Failed to Load Batch Content</h4>
+            <p className="text-xs text-zinc-400 max-w-md mx-auto">{detailError}</p>
+            {onRetryDetail && (
+              <button
+                onClick={onRetryDetail}
+                className="btn-white-primary py-2 px-5 rounded-xl font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+            )}
+          </div>
+        ) : sectionTab === 'live' ? (
+          /* LIVE TAB */
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-rose-400 text-sm font-semibold">
+              <Radio className="w-4 h-4" />
+              <span>Live & Streamed Sessions ({liveLectures.length})</span>
+            </div>
+
+            {liveLectures.length > 0 ? (
+              <div className="space-y-2.5">
+                {liveLectures.map((item, idx) => {
+                  const isCurrent = activeVideo?.assetId === item.video.asset;
                   return (
                     <div
-                      key={`${video.asset}_${vIdx}`}
-                      onClick={() => onPlayVideo(video, node.name, vIdx + 1)}
-                      className={`flex items-center justify-between gap-3 p-3 rounded-xl border transition cursor-pointer group ${
-                        isCurrent
-                          ? 'bg-pink-950/80 border-pink-500 shadow-md shadow-pink-600/30'
-                          : 'bg-pink-950/20 hover:bg-pink-950/60 border-pink-500/15 hover:border-pink-500/40'
+                      key={`${item.video.asset}_${idx}`}
+                      onClick={() => onPlayVideo(item.video, item.chapter, idx + 1)}
+                      className={`oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer ${
+                        isCurrent ? 'border-amber-400/50 bg-[#15130d]' : ''
                       }`}
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition ${
-                          isCurrent
-                            ? 'bg-pink-500 text-white shadow-sm'
-                            : 'bg-pink-600/30 group-hover:bg-pink-600 border border-pink-500/40 text-pink-300 group-hover:text-white'
-                        }`}>
-                          {isCurrent ? <Volume2 className="w-4 h-4 animate-pulse" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-rose-950/70 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+                          <Radio className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
-                          <p className={`text-xs sm:text-sm font-semibold truncate transition ${
-                            isCurrent ? 'text-pink-300 font-bold' : 'text-white group-hover:text-pink-300'
-                          }`}>
-                            {video.title}
-                          </p>
-                          <div className="flex items-center gap-2 mt-0.5">
-                            <span className="text-[10px] text-pink-400 font-mono">
-                              Lecture #{vIdx + 1}
-                            </span>
-                            {isCurrent && (
-                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-pink-500 text-white uppercase">
-                                Playing Now
-                              </span>
-                            )}
-                          </div>
+                          <p className="text-sm font-semibold text-white truncate">{item.video.title}</p>
+                          <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
                         </div>
                       </div>
-
-                      <button className={`py-1.5 px-3 sm:px-4 rounded-lg font-bold text-xs shrink-0 flex items-center gap-1 transition ${
-                        isCurrent 
-                          ? 'bg-pink-500 text-white shadow-md shadow-pink-500/40' 
-                          : 'btn-pink-gradient text-white shadow-sm shadow-pink-600/30'
-                      }`}>
-                        <span>{isCurrent ? 'Playing' : 'Play'}</span>
+                      <button className="btn-white-primary px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer">
                         <Play className="w-3 h-3 fill-current" />
+                        <span>{isCurrent ? 'Playing' : 'Watch'}</span>
                       </button>
                     </div>
                   );
                 })}
               </div>
+            ) : (
+              <div className="p-8 text-center rounded-2xl oled-card space-y-3">
+                <Radio className="w-9 h-9 text-zinc-600 mx-auto" />
+                <h4 className="text-base font-semibold text-white">No Live Stream Scheduled</h4>
+                <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                  All recorded lectures and panel notes for this batch are available inside the Content tab.
+                </p>
+                <button
+                  onClick={() => setSectionTab('content')}
+                  className="btn-white-primary py-2 px-5 rounded-xl font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Folder className="w-3.5 h-3.5" />
+                  <span>Browse Content Folders</span>
+                </button>
+              </div>
             )}
+          </div>
+        ) : sectionTab === 'test' ? (
+          /* TEST TAB */
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold">
+              <Award className="w-4 h-4" />
+              <span>Practice Tests ({allTests.length})</span>
+            </div>
 
-            {/* PDFs List */}
-            {hasPdfs && activeTab === 'pdfs' && (
-              <div className="space-y-2">
-                {filteredPdfs.map((pdf, pIdx) => (
+            {allTests.length > 0 ? (
+              <div className="space-y-2.5">
+                {allTests.map((item, idx) => (
                   <div
-                    key={`${pdf.title}_${pIdx}`}
-                    onClick={() => onViewPdf(pdf, node.name, pIdx + 1)}
-                    className="flex items-center justify-between gap-3 p-3 rounded-xl bg-pink-950/20 hover:bg-pink-950/60 border border-pink-500/15 hover:border-pink-500/40 transition cursor-pointer group"
+                    key={idx}
+                    className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-8 h-8 rounded-lg bg-emerald-500/20 group-hover:bg-emerald-600 border border-emerald-500/30 text-emerald-400 group-hover:text-white flex items-center justify-center shrink-0 transition">
-                        <FileText className="w-4 h-4" />
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-sky-950/70 border border-sky-500/30 text-sky-400 flex items-center justify-center shrink-0">
+                        <Award className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-semibold text-white group-hover:text-emerald-300 transition truncate">
-                          {pdf.title}
+                        <p className="text-sm font-semibold text-white truncate">
+                          {item.test?.title || item.test?.name || `Practice Test #${idx + 1}`}
                         </p>
-                        <span className="text-[10px] text-emerald-400 font-mono">
-                          Panel Note #{pIdx + 1} • Verified Study Material
-                        </span>
+                        <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
                       </div>
                     </div>
-
-                    <button className="py-1.5 px-3 sm:px-4 rounded-lg font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/40 shrink-0 flex items-center gap-1 shadow-sm">
-                      <span>Read Notes</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
                   </div>
+                ))}
+              </div>
+            ) : (
+              <div className="p-8 text-center rounded-2xl oled-card space-y-3">
+                <Award className="w-9 h-9 text-zinc-600 mx-auto" />
+                <h4 className="text-base font-semibold text-white">No Tests Published Yet</h4>
+                <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                  Chapter tests and question sets will appear here once added to this batch.
+                </p>
+              </div>
+            )}
+          </div>
+        ) : (
+          /* CONTENT TAB (Matches Screenshot 1 Folder List + Drill-Down) */
+          <div className="space-y-5">
+            {/* Breadcrumb bar when inside a subfolder */}
+            {pathNodes.length > 0 && !localSearch && (
+              <div className="flex items-center gap-1.5 flex-wrap text-xs text-zinc-400 bg-[#0a0a0d] border border-white/10 rounded-xl px-3.5 py-2.5">
+                <button
+                  onClick={() => handleBreadcrumbClick(-1)}
+                  className="hover:text-white font-medium transition cursor-pointer"
+                >
+                  All Folders
+                </button>
+                {pathNodes.map((node, idx) => (
+                  <React.Fragment key={node.id}>
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+                    <button
+                      onClick={() => handleBreadcrumbClick(idx)}
+                      className={`truncate max-w-[200px] cursor-pointer transition ${
+                        idx === pathNodes.length - 1
+                          ? 'text-amber-400 font-semibold'
+                          : 'hover:text-white'
+                      }`}
+                    >
+                      {node.name}
+                    </button>
+                  </React.Fragment>
                 ))}
               </div>
             )}
 
-            {/* Child Folders (Subfolders) */}
-            {hasChildren && (
-              <div className="space-y-2 pt-2">
-                {filteredChildren.map(child => renderFolderNode(child, depth + 1, node.name))}
+            {/* Compact Search inside batch */}
+            {tree.length > 0 && (
+              <div className="relative">
+                <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={localSearch}
+                  onChange={(e) => setLocalSearch(e.target.value)}
+                  placeholder="Search folders, lectures, or PDF notes..."
+                  className="w-full h-11 pl-10 pr-9 rounded-xl bg-[#0d0d10] border border-white/10 text-zinc-100 placeholder-zinc-500 text-xs sm:text-sm focus:outline-none focus:border-white/25"
+                />
+                {localSearch && (
+                  <button
+                    onClick={() => setLocalSearch('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white text-xs cursor-pointer"
+                    aria-label="Clear search"
+                  >
+                    ✕
+                  </button>
+                )}
               </div>
             )}
-          </div>
-        )}
-      </div>
-    );
-  };
 
-  return (
-    <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-6 space-y-6">
-      {/* Navigation Top Bar */}
-      <div className="flex items-center justify-between flex-wrap gap-3">
-        <button
-          onClick={onBack}
-          className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-pink-950/60 hover:bg-pink-900 text-pink-300 border border-pink-500/30 text-xs sm:text-sm font-semibold transition cursor-pointer"
-        >
-          <ArrowLeft className="w-4 h-4 text-pink-400" />
-          <span>Back to All Batches</span>
-        </button>
+            {localSearch.trim() ? (
+              /* SEARCH RESULTS INSIDE BATCH */
+              <div className="space-y-5">
+                {searchResults.matchedFolders.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                      <Folder className="w-4 h-4" />
+                      <span>Folders ({searchResults.matchedFolders.length})</span>
+                    </div>
+                    {searchResults.matchedFolders.map((item) => (
+                      <div
+                        key={item.node.id}
+                        onClick={() => {
+                          setLocalSearch('');
+                          setFolderPathIds(item.pathIds);
+                        }}
+                        className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="w-11 h-11 rounded-xl bg-[#221a09] border border-[#4a3810] text-[#eab308] flex items-center justify-center shrink-0">
+                            <Folder className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0">
+                            <h4 className="text-[15px] font-semibold text-white truncate">
+                              {item.node.name}
+                            </h4>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">
+                              {item.pathLabel}
+                            </p>
+                          </div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => onToggleSave(course)}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
-              isSaved
-                ? 'bg-pink-600 text-white border-pink-400'
-                : 'bg-pink-950/50 hover:bg-pink-900 text-pink-200 border-pink-500/30'
-            }`}
-          >
-            <Heart className={`w-4 h-4 ${isSaved ? 'fill-current' : 'text-pink-400'}`} />
-            <span>{isSaved ? 'Saved Batch' : 'Save Batch'}</span>
-          </button>
+                {searchResults.matchedVideos.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                      <Video className="w-4 h-4 text-amber-400" />
+                      <span>Videos ({searchResults.matchedVideos.length})</span>
+                    </div>
+                    {searchResults.matchedVideos.map((item, idx) => {
+                      const isCurrent = activeVideo?.assetId === item.video.asset;
+                      return (
+                        <div
+                          key={`${item.video.asset}_${idx}`}
+                          onClick={() => onPlayVideo(item.video, item.chapter, idx + 1)}
+                          className={`oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer ${
+                            isCurrent ? 'border-amber-400/50 bg-[#15130d]' : ''
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                              isCurrent
+                                ? 'bg-white text-black'
+                                : 'bg-zinc-900 border border-white/10 text-zinc-300'
+                            }`}>
+                              {isCurrent ? <Volume2 className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-white truncate">{item.video.title}</p>
+                              <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
+                            </div>
+                          </div>
+                          <span className="btn-white-primary px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0">
+                            {isCurrent ? 'Playing' : 'Play'}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
-          <button
-            onClick={onJoinTelegram}
-            className="btn-pink-gradient px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold text-white flex items-center gap-1.5 shadow-md shadow-pink-600/30 hover:scale-105 transition cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>Join Telegram</span>
-          </button>
-        </div>
-      </div>
+                {searchResults.matchedPdfs.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                      <FileText className="w-4 h-4 text-emerald-400" />
+                      <span>PDF Notes ({searchResults.matchedPdfs.length})</span>
+                    </div>
+                    {searchResults.matchedPdfs.map((item, idx) => (
+                      <div
+                        key={`${item.pdf.title}_${idx}`}
+                        onClick={() => onViewPdf(item.pdf, item.chapter, idx + 1)}
+                        className="oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                            <FileText className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-white truncate">{item.pdf.title}</p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
+                          </div>
+                        </div>
+                        <span className="px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/10 text-zinc-200 text-xs font-semibold shrink-0">
+                          Read
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-      {/* Course Banner Hero Card */}
-      <div className="glass-card rounded-3xl p-5 sm:p-8 border border-pink-500/30 relative overflow-hidden">
-        <div className="absolute top-0 right-0 w-80 h-80 bg-pink-600/15 rounded-full blur-3xl pointer-events-none" />
-
-        <div className="flex flex-col md:flex-row gap-6 items-center md:items-start relative z-10">
-          <div className="w-full md:w-80 aspect-video md:aspect-[4/3] rounded-2xl overflow-hidden bg-pink-950/60 border-2 border-pink-500/40 shrink-0 shadow-xl shadow-pink-600/20">
-            <img
-              src={thumbnail}
-              alt={course.name}
-              className="w-full h-full object-cover"
-              onError={(e) => {
-                (e.target as HTMLImageElement).src = 'https://i.ibb.co/0R7qc34v/1093.jpg';
-              }}
-            />
-          </div>
-
-          <div className="flex-1 space-y-4 text-center md:text-left">
-            <div className="flex flex-wrap items-center justify-center md:justify-start gap-2">
-              <span className="px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-pink-500/20 text-pink-300 border border-pink-500/40">
-                {course.group || 'Batch'}
-              </span>
-              <span className="px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                100% Free Access
-              </span>
-              {course.enrollments ? (
-                <span className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-pink-950/60 text-pink-300 border border-pink-500/30">
-                  <Users className="w-3.5 h-3.5 text-pink-400" />
-                  {course.enrollments.toLocaleString()} enrolled
-                </span>
-              ) : null}
-            </div>
-
-            <h1 className="text-2xl sm:text-3xl lg:text-4xl font-black text-white font-heading leading-tight">
-              {course.name}
-            </h1>
-
-            <p className="text-sm sm:text-base text-pink-200/90 leading-relaxed max-w-3xl">
-              Complete syllabus lectures, official faculty panel notes, chapterwise video walkthroughs, and practice sets. Prepared for board exam excellence.
-            </p>
-
-            {/* Quick Metrics */}
-            <div className="flex flex-wrap items-center justify-center md:justify-start gap-3 pt-2">
-              <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-pink-950/40 border border-pink-500/20 text-xs sm:text-sm text-pink-200">
-                <Video className="w-4 h-4 text-pink-400" />
-                <span className="font-bold text-white">{course.total_videos || 0}</span>
-                <span className="text-pink-300/70">Lectures</span>
+                {searchResults.matchedFolders.length === 0 &&
+                  searchResults.matchedVideos.length === 0 &&
+                  searchResults.matchedPdfs.length === 0 && (
+                    <div className="p-8 text-center rounded-2xl oled-card">
+                      <p className="text-sm text-zinc-400">
+                        No folders, lectures, or notes matched "{localSearch}".
+                      </p>
+                    </div>
+                  )}
               </div>
-              <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-pink-950/40 border border-pink-500/20 text-xs sm:text-sm text-pink-200">
-                <FileText className="w-4 h-4 text-pink-400" />
-                <span className="font-bold text-white">{course.total_pdfs || 0}</span>
-                <span className="text-pink-300/70">Panel Notes</span>
-              </div>
-              <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-pink-950/40 border border-pink-500/20 text-xs sm:text-sm text-pink-200">
-                <Folder className="w-4 h-4 text-pink-400" />
-                <span className="font-bold text-white">{course.total_folders || 0}</span>
-                <span className="text-pink-300/70">Subject Folders</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+            ) : tree.length > 0 ? (
+              <div className="space-y-5">
+                {/* Subfolders List matching Screenshot 1 */}
+                {visibleSubfolders.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                      <Folder className="w-4 h-4" />
+                      <span>Folders ({visibleSubfolders.length})</span>
+                    </div>
 
-      {/* INLINE VIDEO PLAYER (Official Previous Website System with Real Lecture Stream) */}
-      {activeVideo && activeVideo.assetId && (
-        <div id="active-video-player" className="glass-card rounded-3xl overflow-hidden border-2 border-pink-500 shadow-2xl shadow-pink-600/30 animate-in fade-in slide-in-from-top-4 duration-300 scroll-mt-20">
-          <div className="p-3.5 sm:p-4 bg-gradient-to-r from-[#1c0c27] to-[#14081c] border-b border-pink-500/30 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-3 h-3 rounded-full bg-pink-500 animate-ping" />
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-pink-500 text-white uppercase tracking-wider">
-                    {activeVideo.index ? `Lecture #${activeVideo.index}` : "Playing Now"}
-                  </span>
-                  <span className="text-xs text-pink-300/80 font-medium truncate">
-                    {activeVideo.courseTitle || course.name}
-                  </span>
-                </div>
-                <h3 className="text-sm sm:text-base font-bold text-white font-heading truncate mt-0.5">
-                  {activeVideo.title}
-                </h3>
-              </div>
-            </div>
+                    <div className="space-y-2.5">
+                      {visibleSubfolders.map((node) => (
+                        <button
+                          key={node.id}
+                          onClick={() => handleOpenFolder(node)}
+                          className="w-full text-left oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer min-h-[68px]"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <div className="w-11 h-11 rounded-xl bg-[#221a09] border border-[#4a3810] text-[#eab308] flex items-center justify-center shrink-0">
+                              <Folder className="w-5 h-5" />
+                            </div>
+                            <div className="min-w-0">
+                              <h4 className="text-[15px] font-semibold text-white font-heading truncate">
+                                {node.name}
+                              </h4>
+                              <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                                {formatFolderSubtitle(node)}
+                              </p>
+                            </div>
+                          </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              {activeVideo.videoUrl && (
-                <a
-                  href={activeVideo.videoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn-pink-gradient px-3 py-1.5 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition hover:scale-105"
-                  title="Open Official Fullscreen Stream (Previous Website Player)"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Open Full Player</span>
-                </a>
-              )}
-              {hasPrev && onPrevLecture && (
-                <button
-                  onClick={onPrevLecture}
-                  className="px-2.5 py-1.5 rounded-xl bg-pink-950/70 hover:bg-pink-900 text-pink-200 border border-pink-500/30 text-xs font-semibold flex items-center gap-1 cursor-pointer transition"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                  <span className="hidden sm:inline">Prev</span>
-                </button>
-              )}
-              {hasNext && onNextLecture && (
-                <button
-                  onClick={onNextLecture}
-                  className="btn-pink-gradient px-3 py-1.5 rounded-xl text-white text-xs font-bold flex items-center gap-1 shadow-sm cursor-pointer transition"
-                >
-                  <span className="hidden sm:inline">Next</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              )}
-              {onCloseActiveVideo && (
-                <button
-                  onClick={onCloseActiveVideo}
-                  className="p-1.5 rounded-xl bg-pink-950/70 hover:bg-pink-900 text-pink-300 hover:text-white border border-pink-500/30 cursor-pointer transition"
-                  title="Close Player"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
+                          <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-          {/* Embedded Video Player with Fallback & Direct Link */}
-          <div className="relative aspect-video w-full bg-black flex items-center justify-center overflow-hidden">
-            {activeVideo.loading ? (
-              <div className="flex flex-col items-center justify-center gap-3 p-6 text-center">
-                <div className="w-10 h-10 border-4 border-pink-500/30 border-t-pink-500 rounded-full animate-spin" />
-                <p className="text-sm font-bold text-pink-300 font-heading">
-                  Connecting to GB STUDY Official Lecture Stream...
-                </p>
-                <p className="text-xs text-pink-400/70 font-mono">
-                  Loading: {activeVideo.title}
-                </p>
+                {/* Direct Videos & PDFs inside opened folder */}
+                {(currentVideos.length > 0 || currentPdfs.length > 0) && (
+                  <div className="space-y-3">
+                    {currentVideos.length > 0 && currentPdfs.length > 0 && (
+                      <div className="bg-[#0a0a0d] border border-white/10 rounded-xl p-1 grid grid-cols-2 gap-1 max-w-sm">
+                        <button
+                          onClick={() => setMediaTab('videos')}
+                          className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                            mediaTab === 'videos'
+                              ? 'bg-[#1a1a1f] border border-white/15 text-white'
+                              : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                          }`}
+                        >
+                          <Video className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Videos ({currentVideos.length})</span>
+                        </button>
+                        <button
+                          onClick={() => setMediaTab('pdfs')}
+                          className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                            mediaTab === 'pdfs'
+                              ? 'bg-[#1a1a1f] border border-white/15 text-white'
+                              : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                          }`}
+                        >
+                          <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Notes ({currentPdfs.length})</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Videos List */}
+                    {currentVideos.length > 0 && (mediaTab === 'videos' || currentPdfs.length === 0) && (
+                      <div className="space-y-2.5">
+                        {currentPdfs.length === 0 && (
+                          <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                            <Video className="w-4 h-4 text-amber-400" />
+                            <span>Lectures ({currentVideos.length})</span>
+                          </div>
+                        )}
+                        {currentVideos.map((video, vIdx) => {
+                          const isCurrent = activeVideo?.assetId === video.asset;
+                          return (
+                            <div
+                              key={`${video.asset}_${vIdx}`}
+                              onClick={() => onPlayVideo(video, currentChapterTitle, vIdx + 1)}
+                              className={`oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer ${
+                                isCurrent ? 'border-amber-400/50 bg-[#15130d]' : ''
+                              }`}
+                            >
+                              <div className="flex items-center gap-3.5 min-w-0">
+                                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition ${
+                                  isCurrent
+                                    ? 'bg-white text-black'
+                                    : 'bg-zinc-900 border border-white/10 text-zinc-300'
+                                }`}>
+                                  {isCurrent ? (
+                                    <Volume2 className="w-4 h-4" />
+                                  ) : (
+                                    <Play className="w-4 h-4 fill-current ml-0.5" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className={`text-sm font-medium truncate ${
+                                    isCurrent ? 'text-amber-300 font-semibold' : 'text-white'
+                                  }`}>
+                                    {video.title}
+                                  </p>
+                                  <p className="text-xs text-zinc-400 mt-0.5">
+                                    Lecture #{vIdx + 1}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <button className={`px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer ${
+                                isCurrent
+                                  ? 'bg-amber-400 text-black'
+                                  : 'btn-white-primary'
+                              }`}>
+                                <Play className="w-3 h-3 fill-current" />
+                                <span>{isCurrent ? 'Playing' : 'Play'}</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* PDFs List */}
+                    {currentPdfs.length > 0 && (mediaTab === 'pdfs' || currentVideos.length === 0) && (
+                      <div className="space-y-2.5">
+                        {currentVideos.length === 0 && (
+                          <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                            <FileText className="w-4 h-4 text-emerald-400" />
+                            <span>Panel Notes ({currentPdfs.length})</span>
+                          </div>
+                        )}
+                        {currentPdfs.map((pdf, pIdx) => (
+                          <div
+                            key={`${pdf.title}_${pIdx}`}
+                            onClick={() => onViewPdf(pdf, currentChapterTitle, pIdx + 1)}
+                            className="oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div className="w-10 h-10 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                                <FileText className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-white truncate">
+                                  {pdf.title}
+                                </p>
+                                <p className="text-xs text-zinc-400 mt-0.5">
+                                  Panel Note #{pIdx + 1}
+                                </p>
+                              </div>
+                            </div>
+
+                            <button className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold shrink-0 flex items-center gap-1 cursor-pointer">
+                              <span>Read</span>
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {visibleSubfolders.length === 0 && currentVideos.length === 0 && currentPdfs.length === 0 && (
+                  <div className="p-8 text-center rounded-2xl oled-card space-y-2">
+                    <BookOpen className="w-9 h-9 text-zinc-600 mx-auto" />
+                    <p className="text-sm font-medium text-zinc-300">This folder is currently empty.</p>
+                    <button
+                      onClick={() => handleBreadcrumbClick(pathNodes.length - 2)}
+                      className="text-xs text-amber-400 hover:underline cursor-pointer"
+                    >
+                      Go back
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
-              <iframe
-                src={activeVideo.videoUrl || activeVideo.embedUrl}
-                title={activeVideo.title}
-                className="w-full h-full border-0"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-                allowFullScreen
-                referrerPolicy="no-referrer-when-downgrade"
-              />
-            )}
-          </div>
-
-          <div className="px-4 py-2.5 bg-[#14081c] border-t border-pink-500/20 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-pink-300/80">
-            <div className="flex items-center gap-2">
-              <span className="flex h-2 w-2 relative">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
-              <span className="font-semibold text-white">GB STUDY Official Stream Active</span>
-              <span className="text-pink-400">• Real Batch Lecture</span>
-            </div>
-            <div className="flex items-center gap-3">
-              {activeVideo.videoUrl && (
-                <a
-                  href={activeVideo.videoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-pink-300 hover:text-white underline font-semibold flex items-center gap-1"
+              <div className="p-10 text-center rounded-2xl oled-card space-y-3">
+                <BookOpen className="w-10 h-10 text-zinc-600 mx-auto" />
+                <h4 className="text-base font-semibold text-white">Batch Content Scheduled</h4>
+                <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                  Lectures and panel notes for this batch will appear automatically once published.
+                </p>
+                <button
+                  onClick={onJoinTelegram}
+                  className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <span>Open Stream in New Tab</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-              {hasPrev && onPrevLecture && (
-                <button onClick={onPrevLecture} className="hover:text-pink-200 underline cursor-pointer">Previous</button>
-              )}
-              {hasNext && onNextLecture && (
-                <button onClick={onNextLecture} className="hover:text-pink-200 underline cursor-pointer">Next Lecture →</button>
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Join Telegram for Updates</span>
+                </button>
+              </div>
+            )}
+
+            {/* Useful Links Section matching bottom of Screenshot 1 */}
+            <div className="pt-2 space-y-2.5">
+              <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold">
+                <ExternalLink className="w-4 h-4" />
+                <span>Useful Links (2)</span>
+              </div>
+
+              <button
+                onClick={onJoinTelegram}
+                className="w-full text-left oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-950/70 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                    <Send className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-white">Telegram Channel</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">Get batch updates & PDF alerts</p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+              </button>
+
+              {onOpenLogin && (
+                <button
+                  onClick={onOpenLogin}
+                  className="w-full text-left oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-zinc-900 border border-white/10 text-zinc-300 flex items-center justify-center shrink-0">
+                      <ShieldCheck className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white">Target Board Student Sync</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">Optional OTP login for enrolled streams</p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Course Content Section */}
-      <div className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-xl sm:text-2xl font-black text-white font-heading flex items-center gap-2">
-              <FolderOpen className="w-6 h-6 text-pink-500" />
-              Course Curriculum & Content
-            </h2>
-            <p className="text-xs sm:text-sm text-pink-300/70 mt-0.5">
-              Select folders to view chapter lectures, video classes, and verified notes
-            </p>
-          </div>
-
-          {/* Search filter within course */}
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-pink-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={localSearch}
-              onChange={(e) => setLocalSearch(e.target.value)}
-              placeholder="Filter chapters or lectures..."
-              className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-pink-950/30 border border-pink-500/30 text-white placeholder-pink-400/50 text-xs focus:outline-none focus:border-pink-400"
-            />
-            {localSearch && (
-              <button
-                onClick={() => setLocalSearch('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-pink-400 hover:text-white text-xs"
-              >
-                ✕
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Tree Content Rendering */}
-        {loading ? (
-          <div className="p-12 text-center rounded-2xl glass-card">
-            <div className="w-10 h-10 border-4 border-pink-500/30 border-t-pink-500 rounded-full animate-spin mx-auto mb-3" />
-            <p className="text-pink-200 font-bold text-sm">Loading curriculum, videos and notes...</p>
-          </div>
-        ) : detailData && detailData.tree && detailData.tree.length > 0 ? (
-          <div className="space-y-3">
-            {detailData.tree.map(node => renderFolderNode(node, 0))}
-          </div>
-        ) : (
-          <div className="p-12 text-center rounded-2xl glass-card border border-pink-500/20 text-pink-300">
-            <BookOpen className="w-12 h-12 text-pink-500/50 mx-auto mb-3" />
-            <h4 className="text-base font-bold text-white mb-1">Batch Content Scheduled</h4>
-            <p className="text-xs text-pink-300/70 max-w-md mx-auto">
-              Lectures and panel notes for this upcoming batch will be synchronized automatically. Stay tuned on our Telegram channel for live notifications!
-            </p>
-            <button
-              onClick={onJoinTelegram}
-              className="mt-4 btn-pink-gradient py-2 px-5 rounded-xl font-bold text-xs text-white inline-flex items-center gap-1.5 shadow-md shadow-pink-600/30"
-            >
-              <Send className="w-3.5 h-3.5" />
-              Join Telegram for Schedule
-            </button>
           </div>
         )}
       </div>

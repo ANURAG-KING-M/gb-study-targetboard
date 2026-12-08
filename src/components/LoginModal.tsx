@@ -136,7 +136,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             <div>
               <div className="flex items-center gap-1.5">
                 <span className="text-xs font-bold uppercase tracking-wider text-pink-400">
-                  GB STUDY ACCOUNT
+                  L2R STUDY ACCOUNT
                 </span>
                 <Sparkles className="w-3.5 h-3.5 text-pink-400" />
               </div>
@@ -235,7 +235,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </button>
 
               <div className="pt-2 text-center text-[11px] text-pink-400/60">
-                <span>By continuing, you agree to GB STUDY's Free Education Terms.</span>
+                <span>By continuing, you agree to L2R STUDY's Free Education Terms.</span>
               </div>
             </form>
           ) : (
