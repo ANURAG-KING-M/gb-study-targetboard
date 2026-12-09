@@ -45,12 +45,34 @@ function getHeader(headers, name) {
   return undefined;
 }
 
-function extractBearerToken(headers) {
+function extractRequestBearerToken(headers) {
   const auth = getHeader(headers, 'authorization');
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
     const token = auth.slice(7).trim();
     if (token && token !== 'null' && token !== 'undefined') return token;
   }
+  return null;
+}
+
+function isJwtExpired(token) {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf-8'));
+    if (typeof payload?.exp === 'number' && Number.isFinite(payload.exp)) {
+      return Date.now() >= payload.exp * 1000 - 10_000;
+    }
+  } catch {
+    // Non-JWT token
+  }
+  return false;
+}
+
+function extractBearerToken(headers) {
+  const headerToken = extractRequestBearerToken(headers);
+  if (headerToken) return headerToken;
   const envToken = process.env.TARGETBOARD_TOKEN?.trim();
   return envToken || null;
 }
@@ -782,6 +804,7 @@ async function resolveVideoStream(assetId, title, token, siteOrigin) {
               ? 'Your Target Board session expired. Please sign in again with OTP to stream this lecture.'
               : 'Unable to authorize this lecture stream from Target Board.'),
           requiresAuth,
+          tokenExpired: requiresAuth,
           asset_id: cleanAsset,
           title: cleanTitle
         }
@@ -934,6 +957,58 @@ export async function handler(event) {
       return jsonResponse(upstream.status, data);
     } catch (err) {
       return jsonResponse(502, { error: err?.message || 'Failed to verify OTP with Target Board.' });
+    }
+  }
+
+  // 2b. Auth: Validate persisted session token
+  if (apiPath === '/api/auth/session' && method === 'GET') {
+    const reqToken = extractRequestBearerToken(event.headers);
+    if (!reqToken) {
+      return jsonResponse(401, {
+        authenticated: false,
+        valid: false,
+        expired: false,
+        error: 'No session token provided.'
+      });
+    }
+    if (isJwtExpired(reqToken)) {
+      return jsonResponse(401, {
+        authenticated: false,
+        valid: false,
+        expired: true,
+        error: 'Session token has expired.'
+      });
+    }
+    try {
+      const upstream = await fetch(`${TARGETBOARD_API_BASE}/purchase/user/courses`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${reqToken}`,
+          Origin: 'https://targetboard.co.in',
+          Referer: 'https://targetboard.co.in/'
+        },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (upstream.status === 401) {
+        return jsonResponse(401, {
+          authenticated: false,
+          valid: false,
+          expired: true,
+          error: 'Session expired or invalid.'
+        });
+      }
+      return jsonResponse(200, {
+        authenticated: true,
+        valid: true,
+        expired: false
+      });
+    } catch {
+      return jsonResponse(200, {
+        authenticated: true,
+        valid: true,
+        expired: false,
+        offlineFallback: true
+      });
     }
   }
 

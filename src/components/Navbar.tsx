@@ -1,11 +1,12 @@
 import React from 'react';
-import { Search, Heart, Send, ArrowLeft, User } from 'lucide-react';
+import { Search, Heart, Send, MessageCircle, ArrowLeft, User } from 'lucide-react';
 
 interface NavbarProps {
   onSearchClick: () => void;
   onHomeClick: () => void;
   onSavedClick: () => void;
   onTelegramClick: () => void;
+  onWhatsAppClick?: () => void;
   onLoginClick?: () => void;
   currentUser?: { phone: string; name: string } | null;
   savedCount: number;
@@ -19,6 +20,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onHomeClick,
   onSavedClick,
   onTelegramClick,
+  onWhatsAppClick,
   onLoginClick,
   currentUser,
   savedCount,
@@ -132,6 +134,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             <Send className="w-3.5 h-3.5" />
             <span>Telegram</span>
           </button>
+
+          {/* WhatsApp */}
+          {onWhatsAppClick && (
+            <button
+              onClick={onWhatsAppClick}
+              className="hidden sm:flex min-h-[38px] px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-semibold text-xs items-center gap-1.5 transition cursor-pointer"
+              title="Join WhatsApp Channel"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>WhatsApp</span>
+            </button>
+          )}
         </div>
       </div>
     </header>

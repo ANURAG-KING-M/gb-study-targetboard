@@ -61,7 +61,7 @@ function getSafeCourseFilePath(baseDir: string, courseId: string): string | null
   return resolved;
 }
 
-function extractBearerToken(req: express.Request): string | null {
+function extractRequestBearerToken(req: express.Request): string | null {
   const auth = req.headers.authorization;
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
     const token = auth.slice(7).trim();
@@ -69,6 +69,28 @@ function extractBearerToken(req: express.Request): string | null {
       return token;
     }
   }
+  return null;
+}
+
+function isJwtExpired(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf-8')) as { exp?: unknown };
+    if (typeof payload?.exp === 'number' && Number.isFinite(payload.exp)) {
+      return Date.now() >= payload.exp * 1000 - 10_000;
+    }
+  } catch {
+    // Non-JWT token
+  }
+  return false;
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const headerToken = extractRequestBearerToken(req);
+  if (headerToken) return headerToken;
   const envToken = process.env.TARGETBOARD_TOKEN?.trim();
   return envToken || null;
 }
@@ -799,6 +821,7 @@ async function resolveVideoStream(assetId: string, title: string, token: string 
           code: tpRes.status || 502,
           error: msg,
           requiresAuth,
+          tokenExpired: requiresAuth,
           asset_id: cleanAsset,
           title: cleanTitle
         }
@@ -920,6 +943,63 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     return res.status(upstream.status).json(data);
   } catch (err: any) {
     return res.status(502).json({ error: err?.message || 'Failed to verify OTP with Target Board.' });
+  }
+});
+
+// Validate persisted user session token against JWT expiry & Target Board API
+app.get('/api/auth/session', async (req, res) => {
+  const token = extractRequestBearerToken(req);
+  if (!token) {
+    return res.status(401).json({
+      authenticated: false,
+      valid: false,
+      expired: false,
+      error: 'No session token provided.'
+    });
+  }
+
+  if (isJwtExpired(token)) {
+    return res.status(401).json({
+      authenticated: false,
+      valid: false,
+      expired: true,
+      error: 'Session token has expired.'
+    });
+  }
+
+  try {
+    const upstream = await fetch(`${TARGETBOARD_API_BASE}/purchase/user/courses`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Origin: 'https://targetboard.co.in',
+        Referer: 'https://targetboard.co.in/'
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+
+    if (upstream.status === 401) {
+      return res.status(401).json({
+        authenticated: false,
+        valid: false,
+        expired: true,
+        error: 'Session expired or invalid.'
+      });
+    }
+
+    return res.json({
+      authenticated: true,
+      valid: true,
+      expired: false
+    });
+  } catch {
+    // Keep valid non-expired local session if upstream is temporarily unreachable
+    return res.json({
+      authenticated: true,
+      valid: true,
+      expired: false,
+      offlineFallback: true
+    });
   }
 });
 

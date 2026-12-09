@@ -1,14 +1,16 @@
 import React from 'react';
-import { Send, ShieldCheck } from 'lucide-react';
+import { Send, MessageCircle, ShieldCheck } from 'lucide-react';
 
 interface FooterProps {
   onTelegramClick: () => void;
+  onWhatsAppClick?: () => void;
   onHomeClick: () => void;
   onSavedClick: () => void;
 }
 
 export const Footer: React.FC<FooterProps> = ({
   onTelegramClick,
+  onWhatsAppClick,
   onHomeClick,
   onSavedClick
 }) => {
@@ -46,6 +48,12 @@ export const Footer: React.FC<FooterProps> = ({
               <Send className="w-3.5 h-3.5 text-zinc-300" />
               <span>Telegram</span>
             </button>
+            {onWhatsAppClick && (
+              <button onClick={onWhatsAppClick} className="hover:text-emerald-400 transition flex items-center gap-1.5 cursor-pointer min-h-[44px]">
+                <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+                <span>WhatsApp</span>
+              </button>
+            )}
           </div>
         </div>
 

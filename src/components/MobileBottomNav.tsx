@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, Search, Send, Heart } from 'lucide-react';
+import { Home, Search, Send, MessageCircle, Heart } from 'lucide-react';
 
 interface MobileBottomNavProps {
   currentView: 'home' | 'course' | 'saved';
@@ -7,6 +7,7 @@ interface MobileBottomNavProps {
   onSearchClick: () => void;
   onSavedClick: () => void;
   onTelegramClick: () => void;
+  onWhatsAppClick?: () => void;
   savedCount: number;
 }
 
@@ -16,13 +17,14 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   onSearchClick,
   onSavedClick,
   onTelegramClick,
+  onWhatsAppClick,
   savedCount
 }) => {
   // Hide bottom bar inside course detail so the study view matches Screenshot 1 cleanly
   if (currentView === 'course') return null;
 
   return (
-    <nav className="sm:hidden fixed bottom-0 left-0 right-0 z-40 bg-black/95 backdrop-blur-md border-t border-white/10 px-2 py-1 grid grid-cols-4 items-center">
+    <nav className={`sm:hidden fixed bottom-0 left-0 right-0 z-40 bg-black/95 backdrop-blur-md border-t border-white/10 px-1.5 py-1 grid ${onWhatsAppClick ? 'grid-cols-5' : 'grid-cols-4'} items-center`}>
       {/* Home / Batches */}
       <button
         onClick={onHomeClick}
@@ -67,6 +69,17 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         <Send className="w-5 h-5 mb-0.5" />
         <span className="text-[10px]">Telegram</span>
       </button>
+
+      {/* WhatsApp */}
+      {onWhatsAppClick && (
+        <button
+          onClick={onWhatsAppClick}
+          className="min-h-[44px] flex flex-col items-center justify-center rounded-xl text-emerald-400/80 hover:text-emerald-300 transition cursor-pointer"
+        >
+          <MessageCircle className="w-5 h-5 mb-0.5" />
+          <span className="text-[10px]">WhatsApp</span>
+        </button>
+      )}
     </nav>
   );
 };

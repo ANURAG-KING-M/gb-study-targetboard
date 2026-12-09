@@ -1,24 +1,38 @@
 import React from 'react';
-import { Send, X, Bell, BookOpen, FileText, ShieldCheck } from 'lucide-react';
+import { Send, MessageCircle, X, Bell, BookOpen, FileText, ShieldCheck } from 'lucide-react';
+
+export type CommunityModalMode = 'community' | 'telegram' | 'whatsapp';
 
 interface TelegramModalProps {
   isOpen: boolean;
   onClose: () => void;
   telegramUrl?: string;
+  whatsappUrl?: string;
+  mode?: CommunityModalMode;
   totalBatches?: number;
 }
 
 export const TelegramModal: React.FC<TelegramModalProps> = ({
   isOpen,
   onClose,
-  telegramUrl = 'https://t.me/GBFreestudy',
+  telegramUrl = 'https://t.me/+Jlp6eWIQqDU4NzM1',
+  whatsappUrl = 'https://whatsapp.com/channel/0029VbCOwsiGpLHMwYEiHK3w',
+  mode = 'community',
   totalBatches
 }) => {
   if (!isOpen) return null;
 
-  const handleJoin = () => {
-    window.open(telegramUrl, '_blank', 'noopener,noreferrer');
-  };
+  const heading =
+    mode === 'whatsapp'
+      ? 'Join L2R STUDY on WhatsApp'
+      : mode === 'telegram'
+        ? 'Join L2R STUDY on Telegram'
+        : 'Join L2R STUDY Community';
+
+  const subtitle =
+    mode === 'whatsapp'
+      ? 'Follow our official WhatsApp Channel for instant class alerts, PDF notes, and daily batch updates.'
+      : 'Get instant class alerts, chapter panel notes, revision PDFs, and daily practice updates on Telegram & WhatsApp.';
 
   return (
     <div
@@ -50,16 +64,16 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
           </div>
 
           <span className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#e6d59f] mb-1.5">
-            L2R STUDY COMMUNITY
+            {mode === 'whatsapp' ? 'L2R STUDY WHATSAPP' : 'L2R STUDY COMMUNITY'}
           </span>
 
           <h3 className="text-xl font-bold text-white font-heading">
-            Join L2R STUDY on Telegram
+            {heading}
           </h3>
         </div>
 
         <p className="text-zinc-400 text-xs sm:text-sm mb-5 leading-relaxed">
-          Get instant class alerts, chapter panel notes, revision PDFs, and daily practice updates.
+          {subtitle}
         </p>
 
         <div className="grid grid-cols-2 gap-2 mb-6 text-left">
@@ -81,24 +95,63 @@ export const TelegramModal: React.FC<TelegramModalProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-col sm:flex-row gap-2.5">
-          <button
-            onClick={handleJoin}
-            className="flex-1 btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <Send className="w-4 h-4" />
-            <span>Join Telegram</span>
-          </button>
+        <div className="flex flex-col gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {mode === 'whatsapp' ? (
+              <>
+                <a
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-black transition cursor-pointer"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  <span>Join WhatsApp</span>
+                </a>
+                <a
+                  href={telegramUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 transition cursor-pointer"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>Join Telegram</span>
+                </a>
+              </>
+            ) : (
+              <>
+                <a
+                  href={telegramUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-white-primary py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>Join Telegram</span>
+                </a>
+                <a
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="py-3 px-4 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-black transition cursor-pointer"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  <span>Join WhatsApp</span>
+                </a>
+              </>
+            )}
+          </div>
+
           <button
             onClick={onClose}
-            className="py-3 px-5 rounded-xl font-medium text-zinc-300 hover:text-white bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-sm transition cursor-pointer"
+            className="w-full py-2.5 px-5 rounded-xl font-medium text-zinc-300 hover:text-white bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-sm transition cursor-pointer"
           >
             Continue Studying
           </button>
         </div>
 
         <div className="mt-4 text-[11px] text-zinc-500 font-mono">
-          L2R STUDY Official Channel
+          L2R STUDY Official Telegram &amp; WhatsApp Channels
         </div>
       </div>
     </div>

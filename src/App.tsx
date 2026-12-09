@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Search,
   Clock,
@@ -12,11 +12,19 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { Course, CourseDetailResponse, LectureVideo, LecturePdf, TreeNode, ActiveVideoState } from './types';
+import {
+  AuthUser,
+  AUTH_STORAGE_KEY,
+  loadStoredAuthSession,
+  saveStoredAuthSession,
+  clearStoredAuthSession,
+  isStoredSessionExpired
+} from './utils/authSession';
 import { Navbar } from './components/Navbar';
 import { CourseCard } from './components/CourseCard';
 import { CourseDetailView } from './components/CourseDetailView';
 import { SavedBatchesView } from './components/SavedBatchesView';
-import { TelegramModal } from './components/TelegramModal';
+import { TelegramModal, CommunityModalMode } from './components/TelegramModal';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
 import { PdfModal } from './components/PdfModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
@@ -47,18 +55,21 @@ export default function App() {
   const [loadingCourses, setLoadingCourses] = useState<boolean>(true);
   const [coursesError, setCoursesError] = useState<string>('');
 
-  // Target Board session state (kept in memory only, never in localStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  // Restore persisted Target Board session synchronously on app load
+  const [initialSession] = useState(() => loadStoredAuthSession());
+  const [authToken, setAuthToken] = useState<string | null>(() => initialSession?.token ?? null);
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => Boolean(initialSession));
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
-  const [phone, setPhone] = useState<string>('');
+  const [phone, setPhone] = useState<string>(() => initialSession?.user.phone ?? '');
   const [otp, setOtp] = useState<string>('');
-  const [authStep, setAuthStep] = useState<'phone' | 'otp' | 'success'>('phone');
+  const [authStep, setAuthStep] = useState<'phone' | 'otp' | 'success'>(() =>
+    initialSession ? 'success' : 'phone'
+  );
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string>('');
   const [timer, setTimer] = useState<number>(30);
   const [canResend, setCanResend] = useState<boolean>(false);
-  const [currentUser, setCurrentUser] = useState<{ phone: string; name: string } | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
 
   // Countdown timer for OTP
   useEffect(() => {
@@ -149,13 +160,15 @@ export default function App() {
       const userObj = data.user || data.data?.user;
 
       if (resolvedToken) {
-        const user = {
+        const user: AuthUser = {
           phone: cleanPhone,
           name: userObj?.fullName || userObj?.name || `Student (${cleanPhone.slice(-4)})`
         };
+        saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
         setCurrentUser(user);
+        setPhone(cleanPhone);
         setAuthStep('success');
         setTimeout(() => {
           setShowLoginModal(false);
@@ -172,7 +185,8 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
+  const clearAuthSessionState = useCallback(() => {
+    clearStoredAuthSession();
     setAuthToken(null);
     setIsAuthenticated(false);
     setCurrentUser(null);
@@ -180,10 +194,78 @@ export default function App() {
     setOtp('');
     setAuthStep('phone');
     setAuthError('');
-  };
+  }, []);
 
-  // Active view: 'home' | 'course' | 'saved'
-  const [view, setView] = useState<'home' | 'course' | 'saved'>('home');
+  const handleLogout = useCallback(() => {
+    clearAuthSessionState();
+  }, [clearAuthSessionState]);
+
+  const openLoginModal = useCallback(() => {
+    setAuthError('');
+    if (authToken && isAuthenticated && currentUser) {
+      setAuthStep('success');
+    } else if (authStep !== 'otp') {
+      setAuthStep('phone');
+    }
+    setShowLoginModal(true);
+  }, [authToken, isAuthenticated, currentUser, authStep]);
+
+  // Validate restored token against backend on startup & sync login/logout across tabs
+  useEffect(() => {
+    let cancelled = false;
+    const stored = loadStoredAuthSession();
+    if (stored?.token) {
+      fetch('/api/auth/session', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${stored.token}` }
+      })
+        .then(async (res) => {
+          if (cancelled) return;
+          if (res.status === 401) {
+            const payload = await res.json().catch(() => ({}));
+            if (payload?.valid === false) {
+              clearAuthSessionState();
+            }
+          }
+        })
+        .catch(() => {
+          // Keep locally restored non-expired session if network is temporarily offline
+        });
+    }
+
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key !== AUTH_STORAGE_KEY) return;
+      const latest = loadStoredAuthSession();
+      if (latest && !isStoredSessionExpired(latest)) {
+        setAuthToken(latest.token);
+        setIsAuthenticated(true);
+        setCurrentUser(latest.user);
+        setPhone(latest.user.phone);
+        setAuthStep('success');
+      } else {
+        setAuthToken(null);
+        setIsAuthenticated(false);
+        setCurrentUser(null);
+        setPhone('');
+        setOtp('');
+        setAuthStep('phone');
+      }
+    };
+
+    window.addEventListener('storage', handleStorageChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('storage', handleStorageChange);
+    };
+  }, [clearAuthSessionState]);
+
+  // Active view: 'home' | 'course' | 'saved' (initialized from URL hash if present)
+  const [view, setView] = useState<'home' | 'course' | 'saved'>(() => {
+    if (typeof window !== 'undefined') {
+      if (window.location.hash === '#saved') return 'saved';
+    }
+    return 'home';
+  });
   const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
 
   // Course detail & folder tree data
@@ -217,7 +299,18 @@ export default function App() {
 
   // Modals
   const [showTelegramModal, setShowTelegramModal] = useState<boolean>(true);
+  const [communityModalMode, setCommunityModalMode] = useState<CommunityModalMode>('community');
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
+
+  const openTelegramPopup = () => {
+    setCommunityModalMode('telegram');
+    setShowTelegramModal(true);
+  };
+
+  const openWhatsAppPopup = () => {
+    setCommunityModalMode('whatsapp');
+    setShowTelegramModal(true);
+  };
 
   // Video Player state
   const [activeVideo, setActiveVideo] = useState<ActiveVideoState | null>(null);
@@ -320,8 +413,16 @@ export default function App() {
     } catch {}
   };
 
-  // Open a course
-  const handleOpenCourse = async (course: Course) => {
+  // Open a course (with optional history push for clean back-button navigation)
+  const handleOpenCourse = useCallback(async (course: Course, options?: { pushHistory?: boolean }) => {
+    const shouldPushHistory = options?.pushHistory !== false;
+    if (shouldPushHistory && typeof window !== 'undefined') {
+      const targetHash = `#course=${encodeURIComponent(course.id)}`;
+      if (window.location.hash !== targetHash) {
+        window.history.pushState({ view: 'course', courseId: course.id }, '', targetHash);
+      }
+    }
+
     setSelectedCourse(course);
     setView('course');
     setActiveVideo(null);
@@ -388,7 +489,81 @@ export default function App() {
     } finally {
       setLoadingDetail(false);
     }
-  };
+  }, [authToken]);
+
+  const navigateToHome = useCallback((pushHistory = true) => {
+    if (pushHistory && typeof window !== 'undefined' && window.location.hash) {
+      window.history.pushState(
+        { view: 'home', courseId: null },
+        '',
+        `${window.location.pathname}${window.location.search}`
+      );
+    }
+    setView('home');
+    setShowVideoModal(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const navigateToSaved = useCallback((pushHistory = true) => {
+    if (pushHistory && typeof window !== 'undefined' && window.location.hash !== '#saved') {
+      window.history.pushState({ view: 'saved', courseId: null }, '', '#saved');
+    }
+    setView('saved');
+    setShowVideoModal(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const coursesRef = useRef<Course[]>(courses);
+  coursesRef.current = courses;
+  const lastCourseRef = useRef<Course | null>(lastCourse);
+  lastCourseRef.current = lastCourse;
+  const initialHashRestoredRef = useRef<boolean>(false);
+
+  // Restore #course=<id> view if user reloaded directly inside a batch
+  useEffect(() => {
+    if (initialHashRestoredRef.current) return;
+    if (typeof window === 'undefined') return;
+    const hash = window.location.hash;
+    if (!hash.startsWith('#course=')) {
+      initialHashRestoredRef.current = true;
+      return;
+    }
+    const targetId = decodeURIComponent(hash.slice('#course='.length));
+    const found =
+      courses.find((c) => c.id === targetId) ||
+      (lastCourse?.id === targetId ? lastCourse : null);
+    if (found) {
+      initialHashRestoredRef.current = true;
+      handleOpenCourse(found, { pushHistory: false });
+    }
+  }, [courses, lastCourse, handleOpenCourse]);
+
+  // Handle browser/mobile Back & Forward navigation without resetting auth state
+  useEffect(() => {
+    const handlePopState = () => {
+      const hash = window.location.hash;
+      if (hash.startsWith('#course=')) {
+        const courseId = decodeURIComponent(hash.slice('#course='.length));
+        const match =
+          coursesRef.current.find((c) => c.id === courseId) ||
+          (lastCourseRef.current?.id === courseId ? lastCourseRef.current : null);
+        if (match) {
+          handleOpenCourse(match, { pushHistory: false });
+          return;
+        }
+      }
+      if (hash === '#saved') {
+        setView('saved');
+        setShowVideoModal(false);
+        return;
+      }
+      setView('home');
+      setShowVideoModal(false);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [handleOpenCourse]);
 
   // Flat list of videos in current course for next/prev playlist navigation
   const allCourseVideos = React.useMemo(() => {
@@ -482,6 +657,9 @@ export default function App() {
           requiresAuth: false
         });
       } else {
+        if (data?.tokenExpired && authToken) {
+          clearAuthSessionState();
+        }
         setActiveVideo({
           assetId: video.asset,
           title: video.title,
@@ -575,11 +753,13 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 flex flex-col selection:bg-amber-400 selection:text-black">
-      {/* Telegram Popup (Shown on open) */}
+      {/* Telegram & WhatsApp Community Popup (Shown on open) */}
       <TelegramModal
         isOpen={showTelegramModal}
         onClose={() => setShowTelegramModal(false)}
-        telegramUrl="https://t.me/GBFreestudy"
+        telegramUrl="https://t.me/+Jlp6eWIQqDU4NzM1"
+        whatsappUrl="https://whatsapp.com/channel/0029VbCOwsiGpLHMwYEiHK3w"
+        mode={communityModalMode}
         totalBatches={courses.length || undefined}
       />
 
@@ -601,7 +781,7 @@ export default function App() {
         onRetry={handleRetryVideo}
         onOpenLogin={() => {
           setShowVideoModal(false);
-          setShowLoginModal(true);
+          openLoginModal();
         }}
         hasNext={hasNext}
         hasPrev={hasPrev}
@@ -666,7 +846,7 @@ export default function App() {
                     L2R STUDY ACCOUNT
                   </span>
                   <h3 className="text-lg font-bold text-white font-heading">
-                    {currentUser && isAuthenticated ? 'Student Profile' : authStep === 'otp' ? 'Verify OTP' : 'Target Board Login'}
+                    {currentUser && isAuthenticated && authToken ? 'Student Profile' : authStep === 'otp' ? 'Verify OTP' : 'Target Board Login'}
                   </h3>
                 </div>
               </div>
@@ -674,7 +854,7 @@ export default function App() {
 
             {/* Modal Content */}
             <div className="p-6 space-y-5">
-              {currentUser && isAuthenticated && authStep !== 'phone' && authStep !== 'otp' ? (
+              {currentUser && isAuthenticated && authToken ? (
                 <div className="text-center space-y-4 py-2">
                   <div className="w-14 h-14 mx-auto rounded-full bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
                     <CheckCircle2 className="w-7 h-7" />
@@ -851,16 +1031,11 @@ export default function App() {
       {view !== 'course' && (
         <Navbar
           onSearchClick={() => setShowSearchModal(true)}
-          onHomeClick={() => {
-            setView('home');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-          onSavedClick={() => {
-            setView('saved');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-          onTelegramClick={() => setShowTelegramModal(true)}
-          onLoginClick={() => setShowLoginModal(true)}
+          onHomeClick={() => navigateToHome()}
+          onSavedClick={() => navigateToSaved()}
+          onTelegramClick={openTelegramPopup}
+          onWhatsAppClick={openWhatsAppPopup}
+          onLoginClick={openLoginModal}
           currentUser={currentUser}
           savedCount={savedCourses.length}
           currentView={view}
@@ -1014,22 +1189,20 @@ export default function App() {
             loading={loadingDetail}
             detailError={detailError}
             onRetryDetail={() => handleOpenCourse(selectedCourse)}
-            onBack={() => {
-              setView('home');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
+            onBack={() => navigateToHome()}
             isSaved={savedCourses.some(sc => sc.id === selectedCourse.id)}
             onToggleSave={handleToggleSave}
             onPlayVideo={handlePlayVideo}
             onViewPdf={handleViewPdf}
-            onJoinTelegram={() => setShowTelegramModal(true)}
+            onJoinTelegram={openTelegramPopup}
+            onJoinWhatsApp={openWhatsAppPopup}
             activeVideo={activeVideo}
             onCloseActiveVideo={() => setActiveVideo(null)}
             onExpandVideoModal={() => setShowVideoModal(true)}
             onNextLecture={handleNextLecture}
             onPrevLecture={handlePrevLecture}
             onRetryVideo={handleRetryVideo}
-            onOpenLogin={() => setShowLoginModal(true)}
+            onOpenLogin={openLoginModal}
             hasNext={hasNext}
             hasPrev={hasPrev}
           />
@@ -1041,10 +1214,7 @@ export default function App() {
             savedCourses={savedCourses}
             onSelectCourse={handleOpenCourse}
             onToggleSave={handleToggleSave}
-            onBack={() => {
-              setView('home');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
+            onBack={() => navigateToHome()}
             onClearAll={handleClearSaved}
           />
         )}
@@ -1053,31 +1223,21 @@ export default function App() {
       {/* Footer (shown on Home & Saved) */}
       {view !== 'course' && (
         <Footer
-          onTelegramClick={() => setShowTelegramModal(true)}
-          onHomeClick={() => {
-            setView('home');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-          onSavedClick={() => {
-            setView('saved');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
+          onTelegramClick={openTelegramPopup}
+          onWhatsAppClick={openWhatsAppPopup}
+          onHomeClick={() => navigateToHome()}
+          onSavedClick={() => navigateToSaved()}
         />
       )}
 
       {/* Mobile Fixed Bottom Navigation */}
       <MobileBottomNav
         currentView={view}
-        onHomeClick={() => {
-          setView('home');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
+        onHomeClick={() => navigateToHome()}
         onSearchClick={() => setShowSearchModal(true)}
-        onSavedClick={() => {
-          setView('saved');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        onTelegramClick={() => setShowTelegramModal(true)}
+        onSavedClick={() => navigateToSaved()}
+        onTelegramClick={openTelegramPopup}
+        onWhatsAppClick={openWhatsAppPopup}
         savedCount={savedCourses.length}
       />
     </div>

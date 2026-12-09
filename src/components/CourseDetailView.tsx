@@ -8,6 +8,7 @@ import {
   Play,
   Heart,
   Send,
+  MessageCircle,
   Search,
   BookOpen,
   X,
@@ -35,6 +36,7 @@ interface CourseDetailViewProps {
   onPlayVideo: (video: LectureVideo, chapterTitle: string, index: number) => void;
   onViewPdf: (pdf: LecturePdf, chapterTitle: string, index: number) => void;
   onJoinTelegram: () => void;
+  onJoinWhatsApp?: () => void;
   activeVideo?: ActiveVideoState | null;
   onCloseActiveVideo?: () => void;
   onExpandVideoModal?: () => void;
@@ -93,6 +95,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   onPlayVideo,
   onViewPdf,
   onJoinTelegram,
+  onJoinWhatsApp,
   activeVideo,
   onCloseActiveVideo,
   onExpandVideoModal,
@@ -936,7 +939,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
             <div className="pt-2 space-y-2.5">
               <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold">
                 <ExternalLink className="w-4 h-4" />
-                <span>Useful Links (2)</span>
+                <span>Useful Links ({1 + (onJoinWhatsApp ? 1 : 0) + (onOpenLogin ? 1 : 0)})</span>
               </div>
 
               <button
@@ -944,7 +947,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                 className="w-full text-left oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
               >
                 <div className="flex items-center gap-3.5 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-950/70 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                  <div className="w-10 h-10 rounded-xl bg-sky-950/70 border border-sky-500/30 text-sky-400 flex items-center justify-center shrink-0">
                     <Send className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
@@ -954,6 +957,24 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                 </div>
                 <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
               </button>
+
+              {onJoinWhatsApp && (
+                <button
+                  onClick={onJoinWhatsApp}
+                  className="w-full text-left oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-950/70 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                      <MessageCircle className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white">WhatsApp Channel</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">Follow L2R STUDY on WhatsApp</p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
+              )}
 
               {onOpenLogin && (
                 <button
