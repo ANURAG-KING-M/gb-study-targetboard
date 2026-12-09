@@ -18,7 +18,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Radio,
-  Award,
   ExternalLink,
   RotateCw
 } from 'lucide-react';
@@ -104,7 +103,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   hasNext,
   hasPrev
 }) => {
-  const [sectionTab, setSectionTab] = useState<'live' | 'content' | 'test'>('content');
+  const [sectionTab, setSectionTab] = useState<'live' | 'content' | 'pdf'>('content');
   const [folderPathIds, setFolderPathIds] = useState<string[]>([]);
   const [mediaTab, setMediaTab] = useState<'videos' | 'pdfs'>('videos');
   const [localSearch, setLocalSearch] = useState<string>('');
@@ -159,10 +158,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
     }
   }, [currentFolder?.id, currentVideos.length, currentPdfs.length]);
 
-  // Flatten live lectures and tests across the batch tree for Live / Test tabs
-  const { liveLectures, allTests, searchResults } = useMemo(() => {
+  // Flatten live lectures and PDFs across the batch tree for Live / PDF tabs
+  const { liveLectures, allPdfs, searchResults } = useMemo(() => {
     const lives: Array<{ video: LectureVideo; chapter: string }> = [];
-    const tests: Array<{ test: any; chapter: string }> = [];
+    const pdfs: Array<{ pdf: LecturePdf; chapter: string }> = [];
     const matchedFolders: Array<{ node: TreeNode; pathIds: string[]; pathLabel: string }> = [];
     const matchedVideos: Array<{ video: LectureVideo; chapter: string }> = [];
     const matchedPdfs: Array<{ pdf: LecturePdf; chapter: string }> = [];
@@ -189,13 +188,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         }
 
         for (const p of node.pdfs || []) {
+          pdfs.push({ pdf: p, chapter: chapterLabel });
           if (q && p.title.toLowerCase().includes(q)) {
             matchedPdfs.push({ pdf: p, chapter: chapterLabel });
           }
-        }
-
-        for (const t of node.tests || []) {
-          tests.push({ test: t, chapter: chapterLabel });
         }
 
         if (node.children && node.children.length > 0) {
@@ -207,7 +203,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
     walk(tree, [], []);
     return {
       liveLectures: lives,
-      allTests: tests,
+      allPdfs: pdfs,
       searchResults: { matchedFolders, matchedVideos, matchedPdfs }
     };
   }, [tree, localSearch]);
@@ -308,15 +304,15 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
           </button>
 
           <button
-            onClick={() => setSectionTab('test')}
+            onClick={() => setSectionTab('pdf')}
             className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
-              sectionTab === 'test'
+              sectionTab === 'pdf'
                 ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
                 : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
             }`}
           >
-            <Award className="w-4 h-4 text-sky-400" />
-            <span>Test</span>
+            <FileText className="w-4 h-4 text-sky-400" />
+            <span>PDF</span>
           </button>
         </div>
 
@@ -529,41 +525,47 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               </div>
             )}
           </div>
-        ) : sectionTab === 'test' ? (
-          /* TEST TAB */
+        ) : sectionTab === 'pdf' ? (
+          /* PDF TAB */
           <div className="space-y-3">
             <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold">
-              <Award className="w-4 h-4" />
-              <span>Practice Tests ({allTests.length})</span>
+              <FileText className="w-4 h-4" />
+              <span>PDF Notes ({allPdfs.length})</span>
             </div>
 
-            {allTests.length > 0 ? (
+            {allPdfs.length > 0 ? (
               <div className="space-y-2.5">
-                {allTests.map((item, idx) => (
+                {allPdfs.map((item, idx) => (
                   <div
-                    key={idx}
-                    className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3"
+                    key={`${item.pdf.title}_${idx}`}
+                    onClick={() => onViewPdf(item.pdf, item.chapter, idx + 1)}
+                    className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-sky-950/70 border border-sky-500/30 text-sky-400 flex items-center justify-center shrink-0">
-                        <Award className="w-4 h-4" />
+                        <FileText className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-white truncate">
-                          {item.test?.title || item.test?.name || `Practice Test #${idx + 1}`}
+                          {item.pdf.title}
                         </p>
                         <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
                       </div>
                     </div>
+
+                    <button className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold shrink-0 flex items-center gap-1 cursor-pointer">
+                      <span>Read</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 ))}
               </div>
             ) : (
               <div className="p-8 text-center rounded-2xl oled-card space-y-3">
-                <Award className="w-9 h-9 text-zinc-600 mx-auto" />
-                <h4 className="text-base font-semibold text-white">No Tests Published Yet</h4>
+                <FileText className="w-9 h-9 text-zinc-600 mx-auto" />
+                <h4 className="text-base font-semibold text-white">No PDFs Uploaded Yet</h4>
                 <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                  Chapter tests and question sets will appear here once added to this batch.
+                  Chapter PDFs and panel notes will appear here once added to this batch.
                 </p>
               </div>
             )}

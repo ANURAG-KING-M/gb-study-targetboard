@@ -78,8 +78,9 @@ export default function App() {
   // Handle Send OTP against Target Board API proxy
   const handleSendOtp = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const cleanPhone = phone.replace(/\D/g, '');
-    if (cleanPhone.length < 10) {
+    const rawDigits = phone.replace(/\D/g, '');
+    const cleanPhone = rawDigits.length > 10 ? rawDigits.slice(-10) : rawDigits;
+    if (cleanPhone.length !== 10) {
       setAuthError('Please enter a valid 10-digit mobile number.');
       return;
     }
@@ -92,11 +93,17 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mobile: cleanPhone })
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setAuthError('OTP service is temporarily unavailable on this server. Please retry in a moment.');
+        return;
+      }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || data?.success === false) {
         setAuthError(data.message || data.error || 'Could not send OTP. Please check your mobile number.');
         return;
       }
+      setPhone(cleanPhone);
       setAuthStep('otp');
       setOtp('');
       setTimer(30);
@@ -111,9 +118,10 @@ export default function App() {
   // Handle Verify & Login against Target Board API proxy
   const handleVerifyOtp = async (e?: React.FormEvent | React.MouseEvent) => {
     if (e) e.preventDefault();
-    const cleanPhone = phone.replace(/\D/g, '');
+    const rawDigits = phone.replace(/\D/g, '');
+    const cleanPhone = rawDigits.length > 10 ? rawDigits.slice(-10) : rawDigits;
     const cleanOtp = otp.trim();
-    if (cleanOtp.length < 4) {
+    if (cleanPhone.length !== 10 || cleanOtp.length < 4) {
       setAuthError('Please enter a valid OTP code.');
       return;
     }
@@ -126,18 +134,26 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mobile: cleanPhone, code: cleanOtp })
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setAuthError('OTP verification service is temporarily unavailable on this server.');
+        return;
+      }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!res.ok || data?.success === false) {
         setAuthError(data.message || data.error || 'Invalid OTP code. Please try again.');
         return;
       }
 
-      if (data.token) {
+      const resolvedToken = data.token || data.accessToken || data.jwt || data.data?.token;
+      const userObj = data.user || data.data?.user;
+
+      if (resolvedToken) {
         const user = {
           phone: cleanPhone,
-          name: data.user?.fullName || data.user?.name || `Student (${cleanPhone.slice(-4)})`
+          name: userObj?.fullName || userObj?.name || `Student (${cleanPhone.slice(-4)})`
         };
-        setAuthToken(data.token);
+        setAuthToken(resolvedToken);
         setIsAuthenticated(true);
         setCurrentUser(user);
         setAuthStep('success');
@@ -147,7 +163,7 @@ export default function App() {
       } else if (data.tempToken) {
         setAuthError('This number is not registered on Target Board yet. Please complete registration on Target Board first.');
       } else {
-        setAuthError('Unexpected response from authentication server.');
+        setAuthError(data.message || data.error || 'Unexpected response from authentication server.');
       }
     } catch {
       setAuthError('Network error while verifying OTP. Please try again.');
@@ -704,9 +720,14 @@ export default function App() {
                       </div>
                       <input
                         type="tel"
-                        maxLength={10}
+                        maxLength={14}
                         value={phone}
-                        onChange={(e) => setPhone(e.target.value.replace(/\D/g, ''))}
+                        onChange={(e) => {
+                          const digits = e.target.value.replace(/\D/g, '');
+                          const normalized = digits.length > 10 ? digits.slice(-10) : digits;
+                          setPhone(normalized);
+                          if (authError) setAuthError('');
+                        }}
                         placeholder="Enter 10-digit number"
                         className="w-full pl-16 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm font-medium focus:outline-none focus:border-white/40 tracking-wider"
                         autoFocus
@@ -715,8 +736,20 @@ export default function App() {
                   </div>
 
                   {authError && (
-                    <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
-                      {authError}
+                    <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs space-y-2">
+                      <p>{authError}</p>
+                      {/already sent/i.test(authError) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthError('');
+                            setAuthStep('otp');
+                          }}
+                          className="text-amber-400 hover:text-amber-300 font-semibold underline cursor-pointer"
+                        >
+                          I already received the OTP → Enter code
+                        </button>
+                      )}
                     </div>
                   )}
 

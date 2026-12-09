@@ -857,18 +857,32 @@ async function resolveVideoStream(assetId: string, title: string, token: string 
 
 // Auth proxy routes for Target Board OTP login
 app.post('/api/auth/send-otp', async (req, res) => {
-  const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
-  if (mobile.length < 10) {
+  const rawDigits = String(req.body?.mobile || '').replace(/\D/g, '');
+  const mobile = rawDigits.length > 10 ? rawDigits.slice(-10) : rawDigits;
+  if (mobile.length !== 10) {
     return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
   }
   try {
     const upstream = await fetch(`${TARGETBOARD_API_BASE}/auth/send-otp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://targetboard.co.in',
+        Referer: 'https://targetboard.co.in/'
+      },
       body: JSON.stringify({ mobile }),
       signal: AbortSignal.timeout(10000)
     });
-    const data = await upstream.json().catch(() => ({}));
+    const text = await upstream.text();
+    let data: any = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text || 'Unexpected response from Target Board OTP service.' };
+    }
+    if (!upstream.ok || data?.success === false) {
+      return res.status(upstream.status >= 400 ? upstream.status : 400).json(data);
+    }
     return res.status(upstream.status).json(data);
   } catch (err: any) {
     return res.status(502).json({ error: err?.message || 'Failed to reach Target Board OTP service.' });
@@ -876,19 +890,33 @@ app.post('/api/auth/send-otp', async (req, res) => {
 });
 
 app.post('/api/auth/verify-otp', async (req, res) => {
-  const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
+  const rawDigits = String(req.body?.mobile || '').replace(/\D/g, '');
+  const mobile = rawDigits.length > 10 ? rawDigits.slice(-10) : rawDigits;
   const code = String(req.body?.code || '').trim();
-  if (mobile.length < 10 || code.length < 4) {
-    return res.status(400).json({ error: 'Valid mobile number and OTP code are required.' });
+  if (mobile.length !== 10 || code.length < 4) {
+    return res.status(400).json({ error: 'Valid 10-digit mobile number and OTP code are required.' });
   }
   try {
     const upstream = await fetch(`${TARGETBOARD_API_BASE}/auth/verify-otp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://targetboard.co.in',
+        Referer: 'https://targetboard.co.in/'
+      },
       body: JSON.stringify({ mobile, code }),
       signal: AbortSignal.timeout(10000)
     });
-    const data = await upstream.json().catch(() => ({}));
+    const text = await upstream.text();
+    let data: any = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text || 'Unexpected response from Target Board verification service.' };
+    }
+    if (!upstream.ok || data?.success === false) {
+      return res.status(upstream.status >= 400 ? upstream.status : 400).json(data);
+    }
     return res.status(upstream.status).json(data);
   } catch (err: any) {
     return res.status(502).json({ error: err?.message || 'Failed to verify OTP with Target Board.' });
