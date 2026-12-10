@@ -23,6 +23,7 @@ import {
   RotateCw
 } from 'lucide-react';
 import { Course, CourseDetailResponse, TreeNode, LectureVideo, LecturePdf, ActiveVideoState } from '../types';
+import { StreamPlayer } from './StreamPlayer';
 
 interface CourseDetailViewProps {
   course: Course;
@@ -421,7 +422,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                           className="btn-white-primary py-2 px-4 rounded-xl font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
                         >
                           <ShieldCheck className="w-4 h-4" />
-                          <span>Sign In with Target Board OTP</span>
+                          <span>Sign In with Parmar Academy</span>
                         </button>
                       )}
                       <button
@@ -437,15 +438,12 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <iframe
-                    key={playerSrc}
-                    src={playerSrc}
+                  <StreamPlayer
+                    primarySrc={playerSrc}
+                    fallbackUrls={activeVideo.fallbackUrls}
+                    streamType={activeVideo.streamType}
                     title={activeVideo.title}
-                    className="w-full h-full border-0"
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-                    allowFullScreen
-                    referrerPolicy="strict-origin-when-cross-origin"
-                    onError={() => setIframeError(true)}
+                    onPlaybackError={() => setIframeError(true)}
                   />
                 )}
               </div>
@@ -986,8 +984,8 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                       <ShieldCheck className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
-                      <p className="text-sm font-semibold text-white">Target Board Student Sync</p>
-                      <p className="text-xs text-zinc-400 mt-0.5">Optional OTP login for enrolled streams</p>
+                      <p className="text-sm font-semibold text-white">Parmar Academy Student Sync</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">Sign in with OTP or password to sync enrolled batches</p>
                     </div>
                   </div>
                   <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />

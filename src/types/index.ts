@@ -13,7 +13,13 @@ export interface Course {
   thumbnail?: string;
   isPaid?: boolean;
   price?: number;
+  mrp?: number;
   enrolled?: boolean;
+  synced?: boolean;
+  unlockedForAll?: boolean;
+  description?: string;
+  features?: string[];
+  validity?: string;
 }
 
 export interface LectureVideo {
@@ -28,7 +34,8 @@ export interface ActiveVideoState {
   index?: number;
   embedUrl?: string;
   videoUrl?: string;
-  streamType?: 'tpstreams' | 'youtube' | 'direct';
+  fallbackUrls?: string[];
+  streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
   loading?: boolean;
   error?: string;
   requiresAuth?: boolean;

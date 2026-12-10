@@ -1,5 +1,7 @@
 export interface AuthUser {
+  userId?: string;
   phone: string;
+  email?: string;
   name: string;
 }
 
@@ -97,11 +99,16 @@ export function clearStoredAuthSession(): void {
 export function saveStoredAuthSession(token: string, user: AuthUser): StoredAuthSession {
   const cleanToken = String(token || '').trim();
   const expiresAt = decodeJwtExpiryMs(cleanToken);
+  const cleanPhone = String(user.phone || '').trim();
+  const cleanEmail = String(user.email || '').trim();
+  const cleanUserId = String(user.userId || '').trim();
   const session: StoredAuthSession = {
     token: cleanToken,
     user: {
-      phone: String(user.phone || '').trim(),
-      name: String(user.name || '').trim() || 'Student'
+      ...(cleanUserId ? { userId: cleanUserId } : {}),
+      phone: cleanPhone,
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+      name: String(user.name || '').trim() || (cleanPhone ? `Student (${cleanPhone.slice(-4)})` : 'Student')
     },
     savedAt: Date.now(),
     ...(expiresAt ? { expiresAt } : {})
@@ -154,23 +161,29 @@ export function loadStoredAuthSession(): StoredAuthSession | null {
 
   try {
     const parsed = JSON.parse(raw) as StoredAuthSession;
-    if (
-      !parsed ||
-      typeof parsed.token !== 'string' ||
-      !parsed.token.trim() ||
-      !parsed.user ||
-      typeof parsed.user.phone !== 'string' ||
-      !parsed.user.phone.trim()
-    ) {
+    const hasContact =
+      (typeof parsed?.user?.phone === 'string' && parsed.user.phone.trim()) ||
+      (typeof parsed?.user?.email === 'string' && parsed.user.email.trim()) ||
+      (typeof parsed?.user?.userId === 'string' && parsed.user.userId.trim());
+
+    if (!parsed || typeof parsed.token !== 'string' || !parsed.token.trim() || !parsed.user || !hasContact) {
       clearStoredAuthSession();
       return null;
     }
 
+    const cleanPhone = String(parsed.user.phone || '').trim();
+    const cleanEmail = String(parsed.user.email || '').trim();
+    const cleanUserId = String(parsed.user.userId || '').trim();
+
     const normalized: StoredAuthSession = {
       token: parsed.token.trim(),
       user: {
-        phone: parsed.user.phone.trim(),
-        name: String(parsed.user.name || '').trim() || `Student (${parsed.user.phone.slice(-4)})`
+        ...(cleanUserId ? { userId: cleanUserId } : {}),
+        phone: cleanPhone,
+        ...(cleanEmail ? { email: cleanEmail } : {}),
+        name:
+          String(parsed.user.name || '').trim() ||
+          (cleanPhone ? `Student (${cleanPhone.slice(-4)})` : cleanEmail || 'Student')
       },
       savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
       expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : decodeJwtExpiryMs(parsed.token.trim())
@@ -181,7 +194,6 @@ export function loadStoredAuthSession(): StoredAuthSession | null {
       return null;
     }
 
-    // Heal primary localStorage if loaded from sessionStorage/cookie fallback
     if (restoredFromFallback) {
       saveStoredAuthSession(normalized.token, normalized.user);
     }

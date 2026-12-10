@@ -1,5 +1,5 @@
 import React from 'react';
-import { Play, Heart } from 'lucide-react';
+import { Play, Heart, CheckCircle2 } from 'lucide-react';
 import { Course } from '../types';
 
 interface CourseCardProps {
@@ -48,7 +48,7 @@ export const CourseCard: React.FC<CourseCardProps> = ({
     <div
       className={`relative rounded-2xl bg-[#09090b] border ${accent.border} overflow-hidden flex flex-col transition-all duration-200 hover:bg-[#0d0d10]`}
     >
-      {/* Subtle top edge ambient tint matching reference card */}
+      {/* Subtle top edge ambient tint */}
       <div className={`pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b ${accent.glow}`} />
 
       <div className="relative p-3.5 sm:p-4 flex-1 flex flex-col justify-between gap-3.5">
@@ -56,27 +56,39 @@ export const CourseCard: React.FC<CourseCardProps> = ({
           {/* Card Kicker Row */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <span className={`w-2 h-2 rounded-full shrink-0 ${accent.dot}`} />
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  course.unlockedForAll || course.enrolled ? 'bg-emerald-400' : accent.dot
+                }`}
+              />
               <span className={`text-[11px] font-semibold tracking-[0.2em] uppercase truncate ${accent.label}`}>
                 L2R STUDY{groupText ? ` · ${groupText}` : ''}
               </span>
             </div>
 
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleSave(course);
-              }}
-              className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl transition cursor-pointer ${
-                isSaved
-                  ? 'text-amber-400 bg-zinc-900 border border-amber-400/30'
-                  : 'text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900'
-              }`}
-              title={isSaved ? 'Remove from Saved' : 'Save Batch'}
-              aria-label={isSaved ? 'Remove from Saved' : 'Save Batch'}
-            >
-              <Heart className={`w-4 h-4 ${isSaved ? 'fill-amber-400' : ''}`} />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(course.unlockedForAll || course.enrolled) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-semibold uppercase tracking-wider">
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>{course.unlockedForAll ? 'Unlocked' : 'Enrolled'}</span>
+                </span>
+              )}
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSave(course);
+                }}
+                className={`min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl transition cursor-pointer ${
+                  isSaved
+                    ? 'text-amber-400 bg-zinc-900 border border-amber-400/30'
+                    : 'text-zinc-500 hover:text-zinc-200 hover:bg-zinc-900'
+                }`}
+                title={isSaved ? 'Remove from Saved' : 'Save Batch'}
+                aria-label={isSaved ? 'Remove from Saved' : 'Save Batch'}
+              >
+                <Heart className={`w-4 h-4 ${isSaved ? 'fill-amber-400' : ''}`} />
+              </button>
+            </div>
           </div>
 
           {/* Inset Rounded Thumbnail */}

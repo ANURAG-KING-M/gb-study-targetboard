@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, ChevronLeft, ChevronRight, Maximize2, AlertCircle, RefreshCw, ShieldCheck } from 'lucide-react';
+import { StreamPlayer } from './StreamPlayer';
 
 interface VideoPlayerModalProps {
   isOpen: boolean;
@@ -8,6 +9,8 @@ interface VideoPlayerModalProps {
   assetId: string;
   embedUrl?: string;
   videoUrl?: string;
+  fallbackUrls?: string[];
+  streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
   loading?: boolean;
   error?: string;
   requiresAuth?: boolean;
@@ -28,6 +31,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   assetId,
   embedUrl,
   videoUrl,
+  fallbackUrls,
+  streamType,
   loading = false,
   error,
   requiresAuth = false,
@@ -41,11 +46,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   hasPrev
 }) => {
   const [isTheater, setIsTheater] = useState(false);
-  const [iframeError, setIframeError] = useState(false);
+  const [playerError, setPlayerError] = useState(false);
 
-  // Reset error state when video changes
   useEffect(() => {
-    setIframeError(false);
+    setPlayerError(false);
   }, [assetId, embedUrl, videoUrl, error]);
 
   if (!isOpen || !assetId) return null;
@@ -56,7 +60,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       ? rawSrc
       : '';
   const displayError =
-    error || (iframeError ? 'Unable to load the video stream inside the player. Please retry or check your connection.' : '');
+    error || (playerError ? 'Unable to load the video stream inside the player. Please retry or sign in with Parmar Academy.' : '');
 
   return (
     <div
@@ -116,7 +120,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 Loading L2R STUDY stream...
               </p>
               <p className="text-xs text-zinc-500">
-                Connecting lecture stream
+                Connecting Parmar Academy lecture stream
               </p>
             </div>
           ) : displayError || !playerSrc ? (
@@ -139,12 +143,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs sm:text-sm flex items-center gap-2 cursor-pointer"
                   >
                     <ShieldCheck className="w-4 h-4" />
-                    <span>Sign In with Target Board OTP</span>
+                    <span>Sign In with Parmar Academy</span>
                   </button>
                 )}
                 <button
                   onClick={() => {
-                    setIframeError(false);
+                    setPlayerError(false);
                     onRetry?.();
                   }}
                   className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
@@ -155,15 +159,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               </div>
             </div>
           ) : (
-            <iframe
-              key={playerSrc}
-              src={playerSrc}
+            <StreamPlayer
+              primarySrc={playerSrc}
+              fallbackUrls={fallbackUrls}
+              streamType={streamType}
               title={videoTitle}
-              className="w-full h-full border-0"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-              allowFullScreen
-              referrerPolicy="strict-origin-when-cross-origin"
-              onError={() => setIframeError(true)}
+              onPlaybackError={() => setPlayerError(true)}
             />
           )}
         </div>

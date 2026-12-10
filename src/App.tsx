@@ -9,7 +9,9 @@ import {
   KeyRound,
   CheckCircle2,
   RefreshCw,
-  AlertCircle
+  AlertCircle,
+  Lock,
+  Mail
 } from 'lucide-react';
 import { Course, CourseDetailResponse, LectureVideo, LecturePdf, TreeNode, ActiveVideoState } from './types';
 import {
@@ -20,6 +22,7 @@ import {
   clearStoredAuthSession,
   isStoredSessionExpired
 } from './utils/authSession';
+import { isInspectionBlocked, onInspectionBlocked } from './utils/antiInspect';
 import { Navbar } from './components/Navbar';
 import { CourseCard } from './components/CourseCard';
 import { CourseDetailView } from './components/CourseDetailView';
@@ -31,50 +34,100 @@ import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { Footer } from './components/Footer';
 
+const SYNCED_CATALOG_SNAPSHOT_KEY = 'l2r_synced_batches_snapshot';
+
 function matchesCategory(course: Course, cat: string): boolean {
   if (cat === 'all') return true;
+  if (cat === 'enrolled') return Boolean(course.enrolled || course.unlockedForAll);
   const text = `${course.name || ''} ${course.title || ''} ${course.group || ''}`.toLowerCase();
-  if (cat === '12th') return text.includes('12th');
-  if (cat === '11th') return text.includes('11th');
-  if (cat === '10th') return text.includes('10th') || text.includes('मैट्रिक') || text.includes('topper');
-  if (cat === '9th') return text.includes('9th') || text.includes('udaan') || text.includes('uddan') || text.includes('उड़ान');
-  if (cat === 'polytechnic') {
-    return (
-      text.includes('polytechnic') ||
-      text.includes('cuet') ||
-      text.includes('spoken') ||
-      text.includes('exam')
-    );
-  }
+  if (cat === 'ssc') return text.includes('ssc') || text.includes('cgl') || text.includes('chsl') || text.includes('mts') || text.includes('cpo') || text.includes('steno');
+  if (cat === 'railway') return text.includes('railway') || text.includes('ntpc') || text.includes('rrb') || text.includes('group d') || text.includes('alp');
+  if (cat === 'state') return text.includes('state') || text.includes('police') || text.includes('up') || text.includes('bihar') || text.includes('delhi');
+  if (cat === 'combo') return text.includes('combo') || text.includes('+');
   return true;
 }
 
+function buildAuthHeaders(token: string | null, userId?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (userId) {
+    headers['X-User-ID'] = userId;
+  }
+  return headers;
+}
+
 export default function App() {
+  const [inspectionBlocked, setInspectionBlocked] = useState<boolean>(() => isInspectionBlocked());
+
+  useEffect(() => {
+    return onInspectionBlocked(() => {
+      setInspectionBlocked(true);
+    });
+  }, []);
+
   // Courses catalog state
   const [courses, setCourses] = useState<Course[]>([]);
   const [loadingCourses, setLoadingCourses] = useState<boolean>(true);
   const [coursesError, setCoursesError] = useState<string>('');
 
-  // Restore persisted Target Board session synchronously on app load
+  // Restore persisted Parmar Academy session synchronously on app load
   const [initialSession] = useState(() => loadStoredAuthSession());
   const [authToken, setAuthToken] = useState<string | null>(() => initialSession?.token ?? null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => Boolean(initialSession));
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
+  const [loginMethod, setLoginMethod] = useState<'otp' | 'password'>('otp');
   const [phone, setPhone] = useState<string>(() => initialSession?.user.phone ?? '');
+  const [identifier, setIdentifier] = useState<string>('');
+  const [password, setPassword] = useState<string>('');
   const [otp, setOtp] = useState<string>('');
   const [authStep, setAuthStep] = useState<'phone' | 'otp' | 'success'>(() =>
     initialSession ? 'success' : 'phone'
   );
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string>('');
+  const [syncingBatches, setSyncingBatches] = useState<boolean>(false);
+  const [syncStatusText, setSyncStatusText] = useState<string>('');
   const [timer, setTimer] = useState<number>(30);
   const [canResend, setCanResend] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
 
+  const syncEnrolledBatchesAfterLogin = useCallback(async (token: string, userId?: string) => {
+    setSyncingBatches(true);
+    setSyncStatusText('Syncing your Parmar Academy batches, folders, videos & PDFs...');
+    try {
+      const res = await fetch('/api/sync-batches', {
+        method: 'POST',
+        headers: buildAuthHeaders(token, userId)
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && Array.isArray(data.courses)) {
+          setCourses(data.courses);
+          try {
+            localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(data.courses));
+          } catch {}
+          const syncedCount = Number(data.syncedCount || 0);
+          setSyncStatusText(
+            syncedCount > 0
+              ? `Synced ${syncedCount} enrolled batch(es) to permanent database.`
+              : 'Catalog synced and ready for all users.'
+          );
+          return;
+        }
+      }
+    } catch {
+      // Fallback handled by loadCourses effect when authToken updates
+    } finally {
+      setSyncingBatches(false);
+    }
+  }, []);
+
   // Countdown timer for OTP
   useEffect(() => {
     let interval: ReturnType<typeof setInterval> | undefined;
-    if (showLoginModal && authStep === 'otp' && timer > 0) {
+    if (showLoginModal && loginMethod === 'otp' && authStep === 'otp' && timer > 0) {
       interval = setInterval(() => {
         setTimer((prev) => prev - 1);
       }, 1000);
@@ -84,9 +137,9 @@ export default function App() {
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [showLoginModal, authStep, timer]);
+  }, [showLoginModal, loginMethod, authStep, timer]);
 
-  // Handle Send OTP against Target Board API proxy
+  // Handle Send OTP against Parmar Academy API proxy
   const handleSendOtp = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const rawDigits = phone.replace(/\D/g, '');
@@ -126,7 +179,7 @@ export default function App() {
     }
   };
 
-  // Handle Verify & Login against Target Board API proxy
+  // Handle Verify OTP against Parmar Academy API proxy
   const handleVerifyOtp = async (e?: React.FormEvent | React.MouseEvent) => {
     if (e) e.preventDefault();
     const rawDigits = phone.replace(/\D/g, '');
@@ -156,30 +209,89 @@ export default function App() {
         return;
       }
 
-      const resolvedToken = data.token || data.accessToken || data.jwt || data.data?.token;
-      const userObj = data.user || data.data?.user;
+      const resolvedToken = data.token || data.data?.token;
+      const resolvedUserId = String(data.userId || data.user?.userid || data.data?.userid || '').trim();
+      const userObj = data.user || data.data;
 
       if (resolvedToken) {
         const user: AuthUser = {
-          phone: cleanPhone,
-          name: userObj?.fullName || userObj?.name || `Student (${cleanPhone.slice(-4)})`
+          ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+          phone: userObj?.phone || cleanPhone,
+          ...(userObj?.email ? { email: userObj.email } : {}),
+          name: userObj?.name || `Student (${cleanPhone.slice(-4)})`
         };
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
         setCurrentUser(user);
-        setPhone(cleanPhone);
+        setPhone(user.phone);
         setAuthStep('success');
-        setTimeout(() => {
-          setShowLoginModal(false);
-        }, 400);
-      } else if (data.tempToken) {
-        setAuthError('This number is not registered on Target Board yet. Please complete registration on Target Board first.');
+        await syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId);
+        setShowLoginModal(false);
       } else {
-        setAuthError(data.message || data.error || 'Unexpected response from authentication server.');
+        setAuthError(data.message || data.error || 'Unexpected response from Parmar Academy authentication server.');
       }
     } catch {
       setAuthError('Network error while verifying OTP. Please try again.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  // Handle Password Login against Parmar Academy API proxy
+  const handlePasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanIdentifier = identifier.trim();
+    const cleanPassword = password.trim();
+    if (!cleanIdentifier || !cleanPassword) {
+      setAuthError('Please enter your Parmar Academy phone/email and password.');
+      return;
+    }
+
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: cleanIdentifier, password: cleanPassword })
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setAuthError('Login service is temporarily unavailable. Please retry in a moment.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setAuthError(data.message || data.error || 'Invalid login credentials. Please try again.');
+        return;
+      }
+
+      const resolvedToken = data.token || data.data?.token;
+      const resolvedUserId = String(data.userId || data.user?.userid || '').trim();
+      const userObj = data.user || data.data;
+
+      if (resolvedToken) {
+        const user: AuthUser = {
+          ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+          phone: String(userObj?.phone || ''),
+          ...(userObj?.email ? { email: String(userObj.email) } : {}),
+          name: String(userObj?.name || cleanIdentifier)
+        };
+        saveStoredAuthSession(resolvedToken, user);
+        setAuthToken(resolvedToken);
+        setIsAuthenticated(true);
+        setCurrentUser(user);
+        setPhone(user.phone);
+        setPassword('');
+        setAuthStep('success');
+        await syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId);
+        setShowLoginModal(false);
+      } else {
+        setAuthError(data.message || data.error || 'Unexpected response from Parmar Academy authentication server.');
+      }
+    } catch {
+      setAuthError('Network error while signing in. Please try again.');
     } finally {
       setAuthLoading(false);
     }
@@ -192,12 +304,15 @@ export default function App() {
     setCurrentUser(null);
     setPhone('');
     setOtp('');
+    setPassword('');
     setAuthStep('phone');
     setAuthError('');
+    setSyncStatusText('');
   }, []);
 
   const handleLogout = useCallback(() => {
     clearAuthSessionState();
+    setShowLoginModal(true);
   }, [clearAuthSessionState]);
 
   const openLoginModal = useCallback(() => {
@@ -217,7 +332,7 @@ export default function App() {
     if (stored?.token) {
       fetch('/api/auth/session', {
         method: 'GET',
-        headers: { Authorization: `Bearer ${stored.token}` }
+        headers: buildAuthHeaders(stored.token, stored.user.userId)
       })
         .then(async (res) => {
           if (cancelled) return;
@@ -248,6 +363,7 @@ export default function App() {
         setCurrentUser(null);
         setPhone('');
         setOtp('');
+        setPassword('');
         setAuthStep('phone');
       }
     };
@@ -259,7 +375,7 @@ export default function App() {
     };
   }, [clearAuthSessionState]);
 
-  // Active view: 'home' | 'course' | 'saved' (initialized from URL hash if present)
+  // Active view: 'home' | 'course' | 'saved'
   const [view, setView] = useState<'home' | 'course' | 'saved'>(() => {
     if (typeof window !== 'undefined') {
       if (window.location.hash === '#saved') return 'saved';
@@ -276,17 +392,17 @@ export default function App() {
   // Saved / Bookmarked courses in localStorage
   const [savedCourses, setSavedCourses] = useState<Course[]>(() => {
     try {
-      const stored = localStorage.getItem('l2r_study_saved') || localStorage.getItem('gb_study_saved');
+      const stored = localStorage.getItem('l2r_study_saved_parmar');
       return stored ? JSON.parse(stored) : [];
     } catch {
       return [];
     }
   });
 
-  // Last visited course for "Continue Learning"
+  // Last visited course for "Continue Studying"
   const [lastCourse, setLastCourse] = useState<Course | null>(() => {
     try {
-      const stored = localStorage.getItem('l2r_study_last_course') || localStorage.getItem('gb_study_last_course');
+      const stored = localStorage.getItem('l2r_study_last_course_parmar');
       return stored ? JSON.parse(stored) : null;
     } catch {
       return null;
@@ -297,10 +413,20 @@ export default function App() {
   const [category, setCategory] = useState<string>('all');
   const [homeSearchQuery, setHomeSearchQuery] = useState<string>('');
 
-  // Modals
+  // Modals: always show Telegram & WhatsApp join popup first on startup
   const [showTelegramModal, setShowTelegramModal] = useState<boolean>(true);
   const [communityModalMode, setCommunityModalMode] = useState<CommunityModalMode>('community');
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
+
+  // Sequential startup flow: closing community popup checks auth and opens Parmar Academy login gate if unauthenticated
+  const handleCloseCommunityPopup = useCallback(() => {
+    setShowTelegramModal(false);
+    if (!authToken || !isAuthenticated) {
+      setAuthError('');
+      setAuthStep((prev) => (prev === 'otp' ? 'otp' : 'phone'));
+      setShowLoginModal(true);
+    }
+  }, [authToken, isAuthenticated]);
 
   const openTelegramPopup = () => {
     setCommunityModalMode('telegram');
@@ -324,56 +450,62 @@ export default function App() {
   // PDF Notes Viewer state
   const [activePdf, setActivePdf] = useState<{
     title: string;
+    link?: string;
     courseTitle?: string;
     chapterTitle?: string;
     index?: number;
   } | null>(null);
 
-  // 1. Fetch ALL available batches (paid, free, enrolled, and non-enrolled/public) without filters or pagination limits
+  // 1. Fetch ALL Parmar Academy batches (public catalog + permanently synced + user enrolled)
   const loadCourses = useCallback(async () => {
     try {
       setLoadingCourses(true);
       setCoursesError('');
 
-      let data: Course[] = [];
-      const headers: Record<string, string> = authToken
-        ? { Authorization: `Bearer ${authToken}` }
-        : {};
-
-      try {
-        const res = await fetch('/api/courses', { headers });
-        if (res.ok) {
-          const json = await res.json();
-          if (Array.isArray(json.courses)) {
-            data = json.courses;
+      const headers = buildAuthHeaders(authToken, currentUser?.userId);
+      const res = await fetch('/api/courses', { headers });
+      if (!res.ok) {
+        try {
+          const snapshot = localStorage.getItem(SYNCED_CATALOG_SNAPSHOT_KEY);
+          if (snapshot) {
+            const parsed = JSON.parse(snapshot);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setCourses(parsed);
+              return;
+            }
           }
-        }
-      } catch {
-        // Fallback to static json below
+        } catch {}
+        setCoursesError('Unable to load Parmar Academy batches right now. Please try again.');
+        setCourses([]);
+        return;
       }
 
-      if (!data || data.length === 0) {
-        const staticRes = await fetch('/data/courses_list.json');
-        if (staticRes.ok) {
-          const staticJson = await staticRes.json();
-          if (Array.isArray(staticJson)) {
-            data = staticJson;
-          }
-        }
+      const json = await res.json();
+      const data: Course[] = Array.isArray(json?.courses) ? json.courses : [];
+      if (data.length === 0) {
+        setCoursesError('No batches returned from Parmar Academy right now. Please retry.');
+      } else {
+        try {
+          localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(data));
+        } catch {}
       }
-
-      if (!data || data.length === 0) {
-        setCoursesError('Unable to load batches right now. Please try again.');
-      }
-
       setCourses(data);
-    } catch (err) {
-      console.error('Error fetching courses list:', err);
-      setCoursesError('Unable to load batches right now. Please try again.');
+    } catch {
+      try {
+        const snapshot = localStorage.getItem(SYNCED_CATALOG_SNAPSHOT_KEY);
+        if (snapshot) {
+          const parsed = JSON.parse(snapshot);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setCourses(parsed);
+            return;
+          }
+        }
+      } catch {}
+      setCoursesError('Unable to load Parmar Academy batches right now. Please try again.');
     } finally {
       setLoadingCourses(false);
     }
-  }, [authToken]);
+  }, [authToken, currentUser?.userId]);
 
   useEffect(() => {
     loadCourses();
@@ -399,7 +531,7 @@ export default function App() {
         ? prev.filter(c => c.id !== course.id)
         : [...prev, course];
       try {
-        localStorage.setItem('l2r_study_saved', JSON.stringify(updated));
+        localStorage.setItem('l2r_study_saved_parmar', JSON.stringify(updated));
       } catch {}
       return updated;
     });
@@ -408,8 +540,7 @@ export default function App() {
   const handleClearSaved = () => {
     setSavedCourses([]);
     try {
-      localStorage.removeItem('l2r_study_saved');
-      localStorage.removeItem('gb_study_saved');
+      localStorage.removeItem('l2r_study_saved_parmar');
     } catch {}
   };
 
@@ -433,41 +564,22 @@ export default function App() {
     // Store in continue learning
     setLastCourse(course);
     try {
-      localStorage.setItem('l2r_study_last_course', JSON.stringify(course));
+      localStorage.setItem('l2r_study_last_course_parmar', JSON.stringify(course));
     } catch {}
 
-    // Fetch course details
+    // Fetch live Parmar Academy course details & lectures
     try {
       setLoadingDetail(true);
-      let detail: CourseDetailResponse | null = null;
-      let requestFailed = false;
-      const headers: Record<string, string> = authToken
-        ? { Authorization: `Bearer ${authToken}` }
-        : {};
+      const headers = buildAuthHeaders(authToken, currentUser?.userId);
+      const res = await fetch(`/api/course/${encodeURIComponent(course.id)}`, { headers });
 
-      try {
-        const res = await fetch(`/api/course/${encodeURIComponent(course.id)}`, { headers });
-        if (res.ok) {
-          detail = await res.json();
-        } else {
-          requestFailed = true;
-        }
-      } catch {
-        requestFailed = true;
+      if (!res.ok) {
+        setCourseDetail(null);
+        setDetailError('Unable to load batch curriculum right now. Please check your connection and retry.');
+        return;
       }
 
-      if (!detail) {
-        try {
-          const staticRes = await fetch(`/data/courses/${encodeURIComponent(course.id)}.json`);
-          if (staticRes.ok) {
-            detail = await staticRes.json();
-            requestFailed = false;
-          }
-        } catch {
-          // keep requestFailed true
-        }
-      }
-
+      const detail: CourseDetailResponse = await res.json();
       setCourseDetail(detail);
       if (detail?.course) {
         const mergedSelected: Course = {
@@ -479,17 +591,14 @@ export default function App() {
         setCourses((prev) =>
           prev.map((c) => (c.id === course.id ? { ...c, ...mergedSelected } : c))
         );
-      } else if (requestFailed) {
-        setDetailError('Unable to load batch curriculum right now. Please check your connection and retry.');
       }
-    } catch (err) {
-      console.error('Failed to load course details:', err);
+    } catch {
       setCourseDetail(null);
       setDetailError('Unable to load batch curriculum right now. Please retry.');
     } finally {
       setLoadingDetail(false);
     }
-  }, [authToken]);
+  }, [authToken, currentUser?.userId]);
 
   const navigateToHome = useCallback((pushHistory = true) => {
     if (pushHistory && typeof window !== 'undefined' && window.location.hash) {
@@ -595,7 +704,7 @@ export default function App() {
   const hasPrev = currentVideoIndex > 0;
   const hasNext = currentVideoIndex >= 0 && currentVideoIndex < allCourseVideos.length - 1;
 
-  // Play video lecture strictly inside the app (no external redirects or blank popups)
+  // Play video lecture strictly inside the app
   const handlePlayVideo = async (
     video: LectureVideo,
     chapterTitle: string,
@@ -633,9 +742,7 @@ export default function App() {
     });
 
     try {
-      const headers: Record<string, string> = authToken
-        ? { Authorization: `Bearer ${authToken}` }
-        : {};
+      const headers = buildAuthHeaders(authToken, currentUser?.userId);
       const res = await fetch(
         `/api/video?asset=${encodeURIComponent(video.asset)}&title=${encodeURIComponent(video.title)}`,
         { headers }
@@ -652,6 +759,7 @@ export default function App() {
           loading: false,
           videoUrl: resolvedUrl,
           embedUrl: resolvedUrl,
+          fallbackUrls: Array.isArray(data.fallback_urls) ? data.fallback_urls : undefined,
           streamType: data.stream_type,
           error: undefined,
           requiresAuth: false
@@ -695,12 +803,12 @@ export default function App() {
     }
   };
 
-  // Re-resolve active video and refresh open course curriculum automatically after Target Board OTP login
+  // Refresh open course curriculum & retry locked video automatically after Parmar Academy login
   useEffect(() => {
     if (!authToken) return;
     if (view === 'course' && selectedCourse) {
       fetch(`/api/course/${encodeURIComponent(selectedCourse.id)}`, {
-        headers: { Authorization: `Bearer ${authToken}` }
+        headers: buildAuthHeaders(authToken, currentUser?.userId)
       })
         .then((res) => (res.ok ? res.json() : null))
         .then((detail) => {
@@ -711,7 +819,7 @@ export default function App() {
     if (activeVideo?.requiresAuth && lastPlayedArgs) {
       handlePlayVideo(lastPlayedArgs.video, lastPlayedArgs.chapterTitle, lastPlayedArgs.index);
     }
-  }, [authToken]);
+  }, [authToken, currentUser?.userId]);
 
   const handlePrevLecture = () => {
     if (hasPrev) {
@@ -731,6 +839,7 @@ export default function App() {
   const handleViewPdf = (pdf: LecturePdf, chapterTitle: string, index: number) => {
     setActivePdf({
       title: pdf.title,
+      link: pdf.link || pdf.url,
       courseTitle: selectedCourse?.name,
       chapterTitle,
       index
@@ -751,77 +860,42 @@ export default function App() {
     return Boolean(matchCat && matchQuery);
   });
 
+  if (inspectionBlocked) {
+    return <div className="min-h-screen bg-black" />;
+  }
+
+  const hasEnrolledOrUnlocked = courses.some((c) => Boolean(c.enrolled || c.unlockedForAll));
+  const categoryTabs = [
+    { id: 'all', label: 'All Batches' },
+    ...(hasEnrolledOrUnlocked ? [{ id: 'enrolled', label: 'Unlocked & Enrolled' }] : []),
+    { id: 'ssc', label: 'SSC' },
+    { id: 'railway', label: 'Railway' },
+    { id: 'state', label: 'State Exams' },
+    { id: 'combo', label: 'Combo' }
+  ];
+
+  const isAuthGateBlocked = !isAuthenticated || !authToken;
+  const shouldRenderAuthModal = showLoginModal || (isAuthGateBlocked && !showTelegramModal);
+
   return (
     <div className="min-h-screen bg-black text-zinc-100 flex flex-col selection:bg-amber-400 selection:text-black">
-      {/* Telegram & WhatsApp Community Popup (Shown on open) */}
+      {/* Telegram & WhatsApp Community Popup (Shown first on app open) */}
       <TelegramModal
         isOpen={showTelegramModal}
-        onClose={() => setShowTelegramModal(false)}
+        onClose={handleCloseCommunityPopup}
         telegramUrl="https://t.me/+Jlp6eWIQqDU4NzM1"
         whatsappUrl="https://whatsapp.com/channel/0029VbCOwsiGpLHMwYEiHK3w"
         mode={communityModalMode}
         totalBatches={courses.length || undefined}
       />
 
-      {/* Video Streaming Modal (In-App Theater Mode) */}
-      <VideoPlayerModal
-        isOpen={Boolean(activeVideo && showVideoModal)}
-        onClose={() => setShowVideoModal(false)}
-        assetId={activeVideo?.assetId || ''}
-        videoTitle={activeVideo?.title || ''}
-        embedUrl={activeVideo?.embedUrl}
-        videoUrl={activeVideo?.videoUrl}
-        loading={activeVideo?.loading}
-        error={activeVideo?.error}
-        requiresAuth={activeVideo?.requiresAuth}
-        courseTitle={activeVideo?.courseTitle}
-        lectureNumber={activeVideo?.index}
-        onNextLecture={handleNextLecture}
-        onPrevLecture={handlePrevLecture}
-        onRetry={handleRetryVideo}
-        onOpenLogin={() => {
-          setShowVideoModal(false);
-          openLoginModal();
-        }}
-        hasNext={hasNext}
-        hasPrev={hasPrev}
-      />
-
-      {/* PDF Notes Modal */}
-      <PdfModal
-        isOpen={Boolean(activePdf)}
-        onClose={() => setActivePdf(null)}
-        title={activePdf?.title || ''}
-        courseTitle={activePdf?.courseTitle}
-        chapterTitle={activePdf?.chapterTitle}
-        pdfIndex={activePdf?.index}
-      />
-
-      {/* Global Search Modal (Ctrl+K or Header search) */}
-      <GlobalSearchModal
-        isOpen={showSearchModal}
-        onClose={() => setShowSearchModal(false)}
-        courses={courses}
-        onSelectCourse={handleOpenCourse}
-        onPlayLecture={(course, lec, idx) => {
-          handleOpenCourse(course);
-          handlePlayVideo({ title: lec.title, asset: lec.asset || '' }, 'Searched Lecture', idx, course);
-        }}
-        onViewPdfNote={(course, pdf, idx) => {
-          setSelectedCourse(course);
-          setActivePdf({
-            title: pdf.title,
-            courseTitle: course.name,
-            index: idx
-          });
-        }}
-      />
-
-      {/* Student Login & Target Board OTP Modal */}
-      {showLoginModal && (
+      {/* Parmar Academy Login Screen / Account Modal */}
+      {shouldRenderAuthModal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-200"
-          onClick={() => setShowLoginModal(false)}
+          className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-black/95 backdrop-blur-md animate-in fade-in duration-200"
+          onClick={() => {
+            if (!isAuthGateBlocked && !syncingBatches) setShowLoginModal(false);
+          }}
         >
           <div
             className="relative w-full max-w-md bg-[#09090b] rounded-3xl border border-white/15 shadow-2xl overflow-hidden flex flex-col"
@@ -829,13 +903,15 @@ export default function App() {
           >
             {/* Modal Header */}
             <div className="relative px-6 pt-6 pb-4 bg-[#0d0d10] border-b border-white/10">
-              <button
-                onClick={() => setShowLoginModal(false)}
-                className="absolute top-5 right-5 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white border border-white/10 transition cursor-pointer"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              {!isAuthGateBlocked && !syncingBatches && (
+                <button
+                  onClick={() => setShowLoginModal(false)}
+                  className="absolute top-5 right-5 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white border border-white/10 transition cursor-pointer"
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
 
               <div className="flex items-center gap-3">
                 <div className="w-11 h-11 rounded-xl bg-[#221a09] border border-[#4a3810] flex items-center justify-center text-amber-400">
@@ -843,10 +919,16 @@ export default function App() {
                 </div>
                 <div>
                   <span className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#e6d59f]">
-                    L2R STUDY ACCOUNT
+                    L2R STUDY · PARMAR ACADEMY
                   </span>
                   <h3 className="text-lg font-bold text-white font-heading">
-                    {currentUser && isAuthenticated && authToken ? 'Student Profile' : authStep === 'otp' ? 'Verify OTP' : 'Target Board Login'}
+                    {syncingBatches
+                      ? 'Syncing Batches...'
+                      : currentUser && isAuthenticated && authToken
+                        ? 'Student Profile'
+                        : authStep === 'otp' && loginMethod === 'otp'
+                          ? 'Verify OTP'
+                          : 'Parmar Academy Login'}
                   </h3>
                 </div>
               </div>
@@ -854,7 +936,17 @@ export default function App() {
 
             {/* Modal Content */}
             <div className="p-6 space-y-5">
-              {currentUser && isAuthenticated && authToken ? (
+              {syncingBatches ? (
+                <div className="text-center space-y-4 py-6">
+                  <div className="w-12 h-12 mx-auto border-2 border-amber-400/30 border-t-amber-400 rounded-full animate-spin" />
+                  <div>
+                    <h4 className="text-base font-semibold text-white">Extracting &amp; Saving Batches</h4>
+                    <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
+                      {syncStatusText || 'Fetching enrolled folders, video streams, and PDF notes into permanent storage...'}
+                    </p>
+                  </div>
+                </div>
+              ) : currentUser && isAuthenticated && authToken ? (
                 <div className="text-center space-y-4 py-2">
                   <div className="w-14 h-14 mx-auto rounded-full bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
                     <CheckCircle2 className="w-7 h-7" />
@@ -862,18 +954,34 @@ export default function App() {
                   <div>
                     <h4 className="text-base font-semibold text-white">Logged in Successfully</h4>
                     <p className="text-xs text-zinc-300 mt-1">
-                      Mobile Number: <span className="font-mono text-white font-semibold">+91 {currentUser.phone}</span>
+                      Account: <span className="font-mono text-white font-semibold">{currentUser.name}</span>
                     </p>
-                    <p className="text-[11px] text-zinc-500 mt-1">
-                      Synced with Target Board API for enrolled batches and stream playback.
+                    {currentUser.phone && (
+                      <p className="text-xs text-zinc-400 mt-0.5 font-mono">
+                        +91 {currentUser.phone}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-zinc-400 mt-1.5">
+                      {syncStatusText || 'Synced with Parmar Academy API and saved permanently for all portal users.'}
                     </p>
                   </div>
-                  <div className="pt-2 flex items-center justify-center gap-3">
+                  <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
                     <button
                       onClick={() => setShowLoginModal(false)}
-                      className="btn-white-primary py-2.5 px-6 rounded-xl font-semibold text-xs sm:text-sm cursor-pointer"
+                      className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs sm:text-sm cursor-pointer"
                     >
                       Continue Learning
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (authToken) {
+                          syncEnrolledBatchesAfterLogin(authToken, currentUser.userId);
+                        }
+                      }}
+                      className="py-2.5 px-4 rounded-xl font-medium text-xs text-amber-300 hover:text-amber-200 bg-[#221a09] border border-[#4a3810] flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Re-Sync Batches</span>
                     </button>
                     <button
                       onClick={handleLogout}
@@ -883,180 +991,352 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-              ) : authStep === 'phone' ? (
-                <form onSubmit={handleSendOtp} className="space-y-4">
-                  <p className="text-xs text-zinc-400 leading-relaxed">
-                    Sign in with your Target Board mobile number to sync enrolled batches and unlock restricted lecture streams.
-                  </p>
-
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                      Mobile Number
-                    </label>
-                    <div className="relative">
-                      <div className="absolute left-3.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5 text-zinc-400 font-medium text-xs">
-                        <Phone className="w-4 h-4" />
-                        <span>+91</span>
-                      </div>
-                      <input
-                        type="tel"
-                        maxLength={14}
-                        value={phone}
-                        onChange={(e) => {
-                          const digits = e.target.value.replace(/\D/g, '');
-                          const normalized = digits.length > 10 ? digits.slice(-10) : digits;
-                          setPhone(normalized);
-                          if (authError) setAuthError('');
-                        }}
-                        placeholder="Enter 10-digit number"
-                        className="w-full pl-16 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm font-medium focus:outline-none focus:border-white/40 tracking-wider"
-                        autoFocus
-                      />
-                    </div>
-                  </div>
-
-                  {authError && (
-                    <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs space-y-2">
-                      <p>{authError}</p>
-                      {/already sent/i.test(authError) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAuthError('');
-                            setAuthStep('otp');
-                          }}
-                          className="text-amber-400 hover:text-amber-300 font-semibold underline cursor-pointer"
-                        >
-                          I already received the OTP → Enter code
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={authLoading || phone.replace(/\D/g, '').length < 10}
-                    className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
-                  >
-                    {authLoading ? (
-                      <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                    ) : (
-                      <>
-                        <span>Send OTP</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </>
-                    )}
-                  </button>
-                </form>
               ) : (
-                <form onSubmit={handleVerifyOtp} className="space-y-4">
-                  <div className="flex items-center justify-between text-xs text-zinc-400">
-                    <span>OTP sent to <b className="text-white font-mono">+91 {phone}</b></span>
+                <>
+                  {/* Method Toggle: OTP | Password */}
+                  <div className="bg-[#0d0d10] border border-white/10 rounded-xl p-1 grid grid-cols-2 gap-1">
                     <button
                       type="button"
                       onClick={() => {
-                        setAuthStep('phone');
+                        setLoginMethod('otp');
                         setAuthError('');
                       }}
-                      className="text-amber-400 hover:text-amber-300 font-semibold underline cursor-pointer"
+                      className={`min-h-[36px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        loginMethod === 'otp'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
                     >
-                      Edit
+                      Mobile OTP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMethod('password');
+                        setAuthError('');
+                      }}
+                      className={`min-h-[36px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        loginMethod === 'password'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      Password Login
                     </button>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                      Verification Code (OTP)
-                    </label>
-                    <div className="relative">
-                      <KeyRound className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        maxLength={6}
-                        value={otp}
-                        onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
-                        placeholder="Enter OTP"
-                        className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm font-mono tracking-widest text-center focus:outline-none focus:border-white/40"
-                        autoFocus
-                      />
-                    </div>
-                  </div>
+                  {loginMethod === 'password' ? (
+                    <form onSubmit={handlePasswordLogin} className="space-y-4">
+                      <p className="text-xs text-zinc-400 leading-relaxed">
+                        Sign in with your Parmar Academy registered phone or email &amp; password to sync enrolled batches.
+                      </p>
 
-                  {authError && (
-                    <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
-                      {authError}
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          Mobile Number or Email
+                        </label>
+                        <div className="relative">
+                          <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={identifier}
+                            onChange={(e) => {
+                              setIdentifier(e.target.value);
+                              if (authError) setAuthError('');
+                            }}
+                            placeholder="Phone number or email"
+                            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-white/40"
+                            autoFocus
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          Password
+                        </label>
+                        <div className="relative">
+                          <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="password"
+                            value={password}
+                            onChange={(e) => {
+                              setPassword(e.target.value);
+                              if (authError) setAuthError('');
+                            }}
+                            placeholder="Enter password"
+                            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-white/40"
+                          />
+                        </div>
+                      </div>
+
+                      {authError && (
+                        <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
+                          {authError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={authLoading || !identifier.trim() || !password.trim()}
+                        className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                      >
+                        {authLoading ? (
+                          <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                        ) : (
+                          <>
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Sign In</span>
+                          </>
+                        )}
+                      </button>
+                    </form>
+                  ) : authStep === 'phone' ? (
+                    <form onSubmit={handleSendOtp} className="space-y-4">
+                      <p className="text-xs text-zinc-400 leading-relaxed">
+                        Sign in with your Parmar Academy mobile number to sync enrolled batches and unlock restricted lecture streams.
+                      </p>
+
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          Mobile Number
+                        </label>
+                        <div className="relative">
+                          <div className="absolute left-3.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5 text-zinc-400 font-medium text-xs">
+                            <Phone className="w-4 h-4" />
+                            <span>+91</span>
+                          </div>
+                          <input
+                            type="tel"
+                            maxLength={14}
+                            value={phone}
+                            onChange={(e) => {
+                              const digits = e.target.value.replace(/\D/g, '');
+                              const normalized = digits.length > 10 ? digits.slice(-10) : digits;
+                              setPhone(normalized);
+                              if (authError) setAuthError('');
+                            }}
+                            placeholder="Enter 10-digit number"
+                            className="w-full pl-16 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm font-medium focus:outline-none focus:border-white/40 tracking-wider"
+                            autoFocus
+                          />
+                        </div>
+                      </div>
+
+                      {authError && (
+                        <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs space-y-2">
+                          <p>{authError}</p>
+                          {/already sent/i.test(authError) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAuthError('');
+                                setAuthStep('otp');
+                              }}
+                              className="text-amber-400 hover:text-amber-300 font-semibold underline cursor-pointer"
+                            >
+                              I already received the OTP → Enter code
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={authLoading || phone.replace(/\D/g, '').length < 10}
+                        className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                      >
+                        {authLoading ? (
+                          <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                        ) : (
+                          <>
+                            <span>Send OTP</span>
+                            <ArrowRight className="w-4 h-4" />
+                          </>
+                        )}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleVerifyOtp} className="space-y-4">
+                      <div className="flex items-center justify-between text-xs text-zinc-400">
+                        <span>OTP sent to <b className="text-white font-mono">+91 {phone}</b></span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthStep('phone');
+                            setAuthError('');
+                          }}
+                          className="text-amber-400 hover:text-amber-300 font-semibold underline cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          Verification Code (OTP)
+                        </label>
+                        <div className="relative">
+                          <KeyRound className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            maxLength={6}
+                            value={otp}
+                            onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                            placeholder="Enter OTP"
+                            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm font-mono tracking-widest text-center focus:outline-none focus:border-white/40"
+                            autoFocus
+                          />
+                        </div>
+                      </div>
+
+                      {authError && (
+                        <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
+                          {authError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={authLoading || otp.length < 4}
+                        className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        {authLoading ? (
+                          <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                        ) : (
+                          <>
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Verify &amp; Login</span>
+                          </>
+                        )}
+                      </button>
+
+                      <div className="flex items-center justify-between text-xs text-zinc-400 pt-1">
+                        <span>Didn't receive code?</span>
+                        {canResend ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSendOtp()}
+                            className="text-white hover:text-amber-400 font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Resend OTP</span>
+                          </button>
+                        ) : (
+                          <span className="text-zinc-500 font-mono">
+                            Resend in {timer}s
+                          </span>
+                        )}
+                      </div>
+                    </form>
+                  )}
+                  {isAuthGateBlocked && (
+                    <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                      <span>Need updates?</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={openTelegramPopup}
+                          className="text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
+                        >
+                          Telegram
+                        </button>
+                        <span className="text-zinc-600">·</span>
+                        <button
+                          type="button"
+                          onClick={openWhatsAppPopup}
+                          className="text-emerald-400 hover:text-emerald-300 font-semibold cursor-pointer"
+                        >
+                          WhatsApp
+                        </button>
+                      </div>
                     </div>
                   )}
-
-                  <button
-                    type="submit"
-                    disabled={authLoading || otp.length < 4}
-                    className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    {authLoading ? (
-                      <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
-                    ) : (
-                      <>
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>Verify & Login</span>
-                      </>
-                    )}
-                  </button>
-
-                  <div className="flex items-center justify-between text-xs text-zinc-400 pt-1">
-                    <span>Didn't receive code?</span>
-                    {canResend ? (
-                      <button
-                        type="button"
-                        onClick={() => handleSendOtp()}
-                        className="text-white hover:text-amber-400 font-semibold flex items-center gap-1 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>Resend OTP</span>
-                      </button>
-                    ) : (
-                      <span className="text-zinc-500 font-mono">
-                        Resend in {timer}s
-                      </span>
-                    )}
-                  </div>
-                </form>
+                </>
               )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Top Navigation (hidden inside batch detail so Screenshot 1 header takes over cleanly) */}
-      {view !== 'course' && (
-        <Navbar
-          onSearchClick={() => setShowSearchModal(true)}
-          onHomeClick={() => navigateToHome()}
-          onSavedClick={() => navigateToSaved()}
-          onTelegramClick={openTelegramPopup}
-          onWhatsAppClick={openWhatsAppPopup}
-          onLoginClick={openLoginModal}
-          currentUser={currentUser}
-          savedCount={savedCourses.length}
-          currentView={view}
-          courseName={selectedCourse?.name}
-          totalBatches={courses.length || undefined}
-        />
-      )}
+      {/* Block main dashboard, search, video/pdf modals & navigation until login is complete */}
+      {!isAuthGateBlocked && (
+        <>
+          {/* Video Streaming Modal (In-App Theater Mode) */}
+          <VideoPlayerModal
+            isOpen={Boolean(activeVideo && showVideoModal)}
+            onClose={() => setShowVideoModal(false)}
+            assetId={activeVideo?.assetId || ''}
+            videoTitle={activeVideo?.title || ''}
+            embedUrl={activeVideo?.embedUrl}
+            videoUrl={activeVideo?.videoUrl}
+            fallbackUrls={activeVideo?.fallbackUrls}
+            streamType={activeVideo?.streamType}
+            loading={activeVideo?.loading}
+            error={activeVideo?.error}
+            requiresAuth={activeVideo?.requiresAuth}
+            courseTitle={activeVideo?.courseTitle}
+            lectureNumber={activeVideo?.index}
+            onNextLecture={handleNextLecture}
+            onPrevLecture={handlePrevLecture}
+            onRetry={handleRetryVideo}
+            onOpenLogin={() => {
+              setShowVideoModal(false);
+              openLoginModal();
+            }}
+            hasNext={hasNext}
+            hasPrev={hasPrev}
+          />
 
-      {/* Main Content Area */}
-      <main className="flex-1">
-        {/* VIEW 1: HOME CATALOG (Matches Screenshot 2 immediately above the fold) */}
+          {/* PDF Notes Modal */}
+          <PdfModal
+            isOpen={Boolean(activePdf)}
+            onClose={() => setActivePdf(null)}
+            title={activePdf?.title || ''}
+            link={activePdf?.link}
+            courseTitle={activePdf?.courseTitle}
+            chapterTitle={activePdf?.chapterTitle}
+            pdfIndex={activePdf?.index}
+          />
+
+          {/* Global Search Modal (Ctrl+K or Header search) */}
+          <GlobalSearchModal
+            isOpen={showSearchModal}
+            onClose={() => setShowSearchModal(false)}
+            courses={courses}
+            onSelectCourse={handleOpenCourse}
+          />
+
+          {/* Top Navigation */}
+          {view !== 'course' && (
+            <Navbar
+              onSearchClick={() => setShowSearchModal(true)}
+              onHomeClick={() => navigateToHome()}
+              onSavedClick={() => navigateToSaved()}
+              onTelegramClick={openTelegramPopup}
+              onWhatsAppClick={openWhatsAppPopup}
+              onLoginClick={openLoginModal}
+              currentUser={currentUser}
+              savedCount={savedCourses.length}
+              currentView={view}
+              courseName={selectedCourse?.name}
+              totalBatches={courses.length || undefined}
+            />
+          )}
+
+          {/* Main Content Area */}
+          <main className="flex-1">
+        {/* VIEW 1: HOME CATALOG */}
         {view === 'home' && (
           <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 pb-8 space-y-5">
-            {/* Full-width Search Input matching Screenshot 2 */}
+            {/* Full-width Search Input */}
             <div className="relative">
               <Search className="w-4 h-4 text-zinc-400 absolute left-4 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={homeSearchQuery}
                 onChange={(e) => setHomeSearchQuery(e.target.value)}
-                placeholder="Search L2R Study batches..."
+                placeholder="Search Parmar Academy batches..."
                 className="w-full h-12 pl-11 pr-10 rounded-xl bg-[#0e0e11] border border-white/10 text-zinc-100 placeholder-zinc-500 text-sm focus:outline-none focus:border-white/25"
               />
               {homeSearchQuery && (
@@ -1072,14 +1352,7 @@ export default function App() {
 
             {/* Category Filter Tabs */}
             <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
-              {[
-                { id: 'all', label: 'All Batches' },
-                { id: '12th', label: 'Class 12th' },
-                { id: '11th', label: 'Class 11th' },
-                { id: '10th', label: 'Class 10th' },
-                { id: '9th', label: 'Class 9th' },
-                { id: 'polytechnic', label: 'Polytechnic & CUET' },
-              ].map(tab => {
+              {categoryTabs.map(tab => {
                 const count = courses.filter(c => matchesCategory(c, tab.id)).length;
                 const active = category === tab.id;
                 return (
@@ -1165,7 +1438,7 @@ export default function App() {
                 <Search className="w-9 h-9 text-zinc-500 mx-auto" />
                 <h4 className="font-semibold text-white text-base">No batches found</h4>
                 <p className="text-xs text-zinc-400">
-                  Try searching for another keyword like "10th", "12th Science", "9th", or "Polytechnic".
+                  Try searching for another keyword like &quot;SSC&quot;, &quot;GK&quot;, &quot;Maths&quot;, or &quot;Railway&quot;.
                 </p>
                 <button
                   onClick={() => {
@@ -1218,28 +1491,30 @@ export default function App() {
             onClearAll={handleClearSaved}
           />
         )}
-      </main>
+          </main>
 
-      {/* Footer (shown on Home & Saved) */}
-      {view !== 'course' && (
-        <Footer
-          onTelegramClick={openTelegramPopup}
-          onWhatsAppClick={openWhatsAppPopup}
-          onHomeClick={() => navigateToHome()}
-          onSavedClick={() => navigateToSaved()}
-        />
+          {/* Footer (shown on Home & Saved) */}
+          {view !== 'course' && (
+            <Footer
+              onTelegramClick={openTelegramPopup}
+              onWhatsAppClick={openWhatsAppPopup}
+              onHomeClick={() => navigateToHome()}
+              onSavedClick={() => navigateToSaved()}
+            />
+          )}
+
+          {/* Mobile Fixed Bottom Navigation */}
+          <MobileBottomNav
+            currentView={view}
+            onHomeClick={() => navigateToHome()}
+            onSearchClick={() => setShowSearchModal(true)}
+            onSavedClick={() => navigateToSaved()}
+            onTelegramClick={openTelegramPopup}
+            onWhatsAppClick={openWhatsAppPopup}
+            savedCount={savedCourses.length}
+          />
+        </>
       )}
-
-      {/* Mobile Fixed Bottom Navigation */}
-      <MobileBottomNav
-        currentView={view}
-        onHomeClick={() => navigateToHome()}
-        onSearchClick={() => setShowSearchModal(true)}
-        onSavedClick={() => navigateToSaved()}
-        onTelegramClick={openTelegramPopup}
-        onWhatsAppClick={openWhatsAppPopup}
-        savedCount={savedCourses.length}
-      />
     </div>
   );
 }

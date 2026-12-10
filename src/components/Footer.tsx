@@ -32,7 +32,7 @@ export const Footer: React.FC<FooterProps> = ({
                 L2R STUDY
               </span>
               <p className="text-xs text-zinc-400">
-                Target Board Free Lectures & Notes
+                Parmar Academy Batches, Lectures &amp; PDF Notes
               </p>
             </div>
           </div>
@@ -58,10 +58,10 @@ export const Footer: React.FC<FooterProps> = ({
         </div>
 
         <div className="pt-5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-zinc-500 text-center sm:text-left">
-          <p>© {new Date().getFullYear()} L2R STUDY. Free education for every student.</p>
+          <p>© {new Date().getFullYear()} L2R STUDY. SSC, Railway &amp; Competitive Exam Learning.</p>
           <div className="flex items-center gap-1.5 text-zinc-400">
             <ShieldCheck className="w-4 h-4 text-zinc-400" />
-            <span>Free Access • Target Board Syllabus</span>
+            <span>Parmar Academy Sync • SSC &amp; Railway</span>
           </div>
         </div>
       </div>
