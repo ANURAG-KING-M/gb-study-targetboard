@@ -50,7 +50,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   useEffect(() => {
     setPlayerError(false);
-  }, [assetId, embedUrl, videoUrl, error]);
+  }, [assetId, embedUrl, videoUrl, error, loading]);
 
   if (!isOpen || !assetId) return null;
 

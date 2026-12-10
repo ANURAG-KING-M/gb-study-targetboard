@@ -445,6 +445,7 @@ export default function App() {
     video: LectureVideo;
     chapterTitle: string;
     index: number;
+    courseOverride?: Course;
   } | null>(null);
 
   // PDF Notes Viewer state
@@ -709,11 +710,12 @@ export default function App() {
     video: LectureVideo,
     chapterTitle: string,
     index: number,
-    courseOverride?: Course
+    courseOverride?: Course,
+    forceRefresh = false
   ) => {
     const activeCourse = courseOverride || selectedCourse;
     const courseTitle = activeCourse ? `${activeCourse.name} • ${chapterTitle}` : chapterTitle;
-    setLastPlayedArgs({ video, chapterTitle, index });
+    setLastPlayedArgs({ video, chapterTitle, index, courseOverride });
 
     if (!video.asset) {
       setActiveVideo({
@@ -743,8 +745,9 @@ export default function App() {
 
     try {
       const headers = buildAuthHeaders(authToken, currentUser?.userId);
+      const refreshQuery = forceRefresh ? '&refresh=1' : '';
       const res = await fetch(
-        `/api/video?asset=${encodeURIComponent(video.asset)}&title=${encodeURIComponent(video.title)}`,
+        `/api/video?asset=${encodeURIComponent(video.asset)}&title=${encodeURIComponent(video.title)}${refreshQuery}`,
         { headers }
       );
       const data = await res.json().catch(() => ({}));
@@ -799,7 +802,13 @@ export default function App() {
 
   const handleRetryVideo = () => {
     if (lastPlayedArgs) {
-      handlePlayVideo(lastPlayedArgs.video, lastPlayedArgs.chapterTitle, lastPlayedArgs.index);
+      handlePlayVideo(
+        lastPlayedArgs.video,
+        lastPlayedArgs.chapterTitle,
+        lastPlayedArgs.index,
+        lastPlayedArgs.courseOverride,
+        true
+      );
     }
   };
 
@@ -817,7 +826,13 @@ export default function App() {
         .catch(() => {});
     }
     if (activeVideo?.requiresAuth && lastPlayedArgs) {
-      handlePlayVideo(lastPlayedArgs.video, lastPlayedArgs.chapterTitle, lastPlayedArgs.index);
+      handlePlayVideo(
+        lastPlayedArgs.video,
+        lastPlayedArgs.chapterTitle,
+        lastPlayedArgs.index,
+        lastPlayedArgs.courseOverride,
+        true
+      );
     }
   }, [authToken, currentUser?.userId]);
 

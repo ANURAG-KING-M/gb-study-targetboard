@@ -65,6 +65,9 @@ interface StoredVideoStream {
   ytFlag: number;
   candidates: ResolvedStreamCandidate[];
   updatedAt: number;
+  resolvedFromDetails?: boolean;
+  cookieHeader?: string;
+  freeFlag?: string;
 }
 
 interface StoredBatchRecord {
@@ -84,11 +87,17 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
+interface StreamProxyAuthContext {
+  cookieHeader?: string;
+  expiresAt: number;
+}
+
 const publicCoursesCache = {
   value: null as CacheEntry<NormalizedCourse[]> | null
 };
 const courseDetailCache = new Map<string, CacheEntry<any>>();
 const videoStreamCache = new Map<string, StoredVideoStream & { expiresAt: number }>();
+const streamProxyAuthMap = new Map<string, StreamProxyAuthContext>();
 
 // Persistent in-memory + disk-backed datastore for all synced Parmar batches
 let syncedDb: SyncedDatabase = loadSyncedDb();
@@ -339,67 +348,182 @@ function classifyPlayableUrl(rawUrl: string, ytFlag = 0): ResolvedStreamCandidat
   return { stream_type: 'direct', url: safeUrl };
 }
 
+function extractAppxCookieHeader(item: any): string | undefined {
+  const key = typeof item?.cookie_key === 'string' ? item.cookie_key.trim() : '';
+  const val = typeof item?.cookie_value === 'string' ? item.cookie_value.trim() : '';
+  if (!val) return undefined;
+  if (key && !val.startsWith(`${key}=`)) {
+    return `${key}=${val}`;
+  }
+  return val.includes('=') ? val : `Edge-Cache-Cookie=${val}`;
+}
+
+function registerProxyStreamAuth(cookieHeader?: string): string | undefined {
+  if (!cookieHeader) return undefined;
+  if (streamProxyAuthMap.size > 500) {
+    const now = Date.now();
+    for (const [k, v] of streamProxyAuthMap.entries()) {
+      if (v.expiresAt <= now) streamProxyAuthMap.delete(k);
+    }
+    if (streamProxyAuthMap.size > 500) {
+      const oldest = streamProxyAuthMap.keys().next().value;
+      if (oldest) streamProxyAuthMap.delete(oldest);
+    }
+  }
+  const sk = crypto.createHash('sha256').update(cookieHeader).digest('hex').slice(0, 24);
+  streamProxyAuthMap.set(sk, {
+    cookieHeader,
+    expiresAt: Date.now() + 2 * 60 * 60 * 1000
+  });
+  return sk;
+}
+
+function buildPlayerIframeUrl(item: any): string | null {
+  const token = typeof item?.video_player_token === 'string' ? item.video_player_token.trim() : '';
+  const rawPlayerUrl = typeof item?.video_player_url === 'string' ? item.video_player_url.trim() : '';
+
+  // Placeholder '1234' with empty token= in course_class_freecontentv2 is not playable directly
+  if (!token || (token === '1234' && (!rawPlayerUrl || /[?&]token=$/i.test(rawPlayerUrl)))) {
+    if (rawPlayerUrl && !/[?&]token=$/i.test(rawPlayerUrl)) {
+      return sanitizeHttpUrl(rawPlayerUrl) || null;
+    }
+    return null;
+  }
+
+  try {
+    const fallbackBase = `https://player.akamai.net.in/${Number(item?.uhs_version) >= 3 ? 'secure-player-v3' : 'secure-player'}`;
+    const targetUrl = new URL(sanitizeHttpUrl(rawPlayerUrl) || fallbackBase);
+    targetUrl.searchParams.set('token', token);
+    targetUrl.searchParams.delete('isMobile');
+    return targetUrl.toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseHlsQualitiesFromPlaylist(playlistText: string): Array<{ quality: string; path: string }> {
+  if (typeof playlistText !== 'string' || !playlistText.includes('#EXT-X-STREAM-INF:')) {
+    return [];
+  }
+  const cleaned = playlistText.replace(/(\r\n|\n|\r)/gm, '').replace('#EXTM3U', '');
+  const parts = cleaned.split('#EXT-X-STREAM-INF:');
+  const entries: Array<{ quality: string; path: string }> = [];
+  for (const part of parts) {
+    if (!part) continue;
+    const fields = part.split(',');
+    const urlLine = (fields[fields.length - 1] || '').replace('CLOSED-CAPTIONS=NONE', '').trim();
+    if (!/^https?:\/\//i.test(urlLine)) continue;
+    const resField = fields.find((f) => f.includes('RESOLUTION=')) || '';
+    const height = resField.replace('RESOLUTION=', '').split('x')[1] || 'HLS';
+    entries.push({ quality: height, path: urlLine });
+  }
+  return entries;
+}
+
 function extractCandidatesFromAppxItem(item: any): ResolvedStreamCandidate[] {
   const candidates: ResolvedStreamCandidate[] = [];
   const seenUrls = new Set<string>();
   const ytFlag = Number(item?.ytFlag || item?.ytFlagWeb || 0);
 
-  const pushRaw = (val: unknown, quality?: string, forceYt = false) => {
-    if (typeof val !== 'string' || !val.trim()) return;
-    const dec = decryptAppxField(val) || val.trim();
-    const classified = classifyPlayableUrl(dec, forceYt ? 1 : ytFlag);
+  const pushUrl = (classified: ResolvedStreamCandidate | null, quality?: string) => {
     if (!classified) return;
     if (seenUrls.has(classified.url)) return;
     seenUrls.add(classified.url);
     candidates.push(quality ? { ...classified, quality } : classified);
   };
 
+  const pushRaw = (val: unknown, quality?: string, forceYt = false) => {
+    if (typeof val !== 'string' || !val.trim()) return;
+    const dec = decryptAppxField(val) || val.trim();
+    const classified = classifyPlayableUrl(dec, forceYt ? 1 : ytFlag);
+    pushUrl(classified, quality);
+
+    // Some AppX DRM/HLS URLs contain duplicate ".m3u8.m3u8"; keep trimmed ".m3u8" fallback too
+    if (classified && /\.m3u8\.m3u8(\?|$)/i.test(classified.url)) {
+      const fixed = classified.url.replace(/\.m3u8\.m3u8(\?|$)/i, '.m3u8$1');
+      pushUrl({ ...classified, url: fixed }, quality ? `${quality}-alt` : undefined);
+    }
+  };
+
   if (Array.isArray(item?.download_links)) {
-    const preferredOrder = ['720p', '480p', '1080p', '360p', '240p'];
+    const preferredOrder = ['720p', '480p', '1080p', '360p', '240p', '144p'];
     const sorted = [...item.download_links].sort((a, b) => {
       const qa = preferredOrder.indexOf(String(a?.quality || a?.bitrate || '').toLowerCase());
       const qb = preferredOrder.indexOf(String(b?.quality || b?.bitrate || '').toLowerCase());
       return (qa === -1 ? 99 : qa) - (qb === -1 ? 99 : qb);
     });
     for (const dl of sorted) {
-      pushRaw(dl?.path, String(dl?.quality || dl?.bitrate || ''));
-    }
-  }
-
-  pushRaw(item?.download_link, 'Download');
-  pushRaw(item?.file_link, 'Primary');
-
-  if (Array.isArray(item?.encrypted_links)) {
-    for (const enc of item.encrypted_links) {
-      pushRaw(enc?.path, String(enc?.quality || 'Stream'));
+      const q = String(dl?.quality || dl?.bitrate || '');
+      pushRaw(dl?.path, q);
+      pushRaw(dl?.backup_url, q ? `${q}-b1` : 'Backup 1');
+      pushRaw(dl?.backup_url2, q ? `${q}-b2` : 'Backup 2');
     }
   }
 
   if (Array.isArray(item?.livestream_links)) {
     for (const ls of item.livestream_links) {
-      pushRaw(ls?.path, String(ls?.quality || 'Live'));
+      const q = String(ls?.quality || 'Live');
+      pushRaw(ls?.path, q);
+      if (typeof ls?.path === 'string' && ls.path.includes('?')) {
+        const dec = decryptAppxField(ls.path) || ls.path.trim();
+        if (dec.includes('?')) pushRaw(dec.split('?')[0], `${q}-clean`);
+      }
+      pushRaw(ls?.backup_url, `${q}-b1`);
+      pushRaw(ls?.backup_url2, `${q}-b2`);
+    }
+  }
+
+  if (Array.isArray(item?.encrypted_links)) {
+    for (const enc of item.encrypted_links) {
+      const q = String(enc?.quality || 'Stream');
+      pushRaw(enc?.path, q);
+      pushRaw(enc?.backup_url, `${q}-b1`);
+      pushRaw(enc?.backup_url2, `${q}-b2`);
+    }
+  }
+
+  if (Array.isArray(item?.webdrm_links)) {
+    for (const wd of item.webdrm_links) {
+      pushRaw(wd?.path, String(wd?.quality || 'DRM'));
+    }
+  }
+
+  pushRaw(item?.hls_stream_url, 'HLS');
+  pushRaw(item?.recording_hls, 'Recording');
+  pushRaw(item?.download_link, 'Download');
+  pushRaw(item?.file_link, 'Primary');
+  pushRaw(item?.download_link2, 'Alt');
+
+  if (item?.video_id) {
+    const rawVid = decryptAppxField(item.video_id) || String(item.video_id).trim();
+    if (rawVid && (ytFlag === 1 || /^[a-zA-Z0-9_-]{11}$/.test(rawVid))) {
+      pushRaw(rawVid, 'YouTube', true);
     }
   }
 
   pushRaw(item?.embed_url, 'Embed');
-  pushRaw(item?.video_player_url, 'Player');
-  pushRaw(item?.recording_hls, 'Recording');
-  pushRaw(item?.download_link2, 'Alt');
-
-  if (item?.video_id && ytFlag === 1) {
-    pushRaw(String(item.video_id), 'YouTube', true);
+  const playerUrl = buildPlayerIframeUrl(item);
+  if (playerUrl) {
+    pushUrl(classifyPlayableUrl(playerUrl, 0), 'Player');
   }
 
   return candidates;
 }
 
-function buildClientPlaybackUrls(candidates: ResolvedStreamCandidate[]): {
+function buildClientPlaybackUrls(
+  candidates: ResolvedStreamCandidate[],
+  cookieHeader?: string
+): {
   primaryType: ResolvedStreamCandidate['stream_type'];
   primaryUrl: string;
   fallbackUrls: string[];
 } {
   const orderedUrls: string[] = [];
   const seen = new Set<string>();
+  const sk = registerProxyStreamAuth(cookieHeader);
+  const makeProxyUrl = (rawUrl: string) =>
+    `/api/stream-proxy?url=${encodeURIComponent(rawUrl)}${sk ? `&sk=${encodeURIComponent(sk)}` : ''}`;
+
   const pushUrl = (u: string) => {
     if (!u || seen.has(u)) return;
     seen.add(u);
@@ -410,11 +534,11 @@ function buildClientPlaybackUrls(candidates: ResolvedStreamCandidate[]): {
     if (c.stream_type === 'youtube') {
       pushUrl(c.url);
     } else if (c.stream_type === 'hls') {
-      // Proxy HLS manifests/segments through same-origin endpoint so CORS & Referer headers always succeed
-      pushUrl(`/api/stream-proxy?url=${encodeURIComponent(c.url)}`);
+      // Proxy HLS manifests/segments through same-origin endpoint so CORS, Cookie & Referer headers always succeed
+      pushUrl(makeProxyUrl(c.url));
       pushUrl(c.url);
     } else if (c.stream_type === 'mp4') {
-      pushUrl(`/api/stream-proxy?url=${encodeURIComponent(c.url)}`);
+      pushUrl(makeProxyUrl(c.url));
       pushUrl(c.url);
     } else {
       pushUrl(c.url);
@@ -600,6 +724,19 @@ function mergeCourseTrees(primary: any[], secondary: any[]): any[] {
   return merged;
 }
 
+function sanitizeStreamCandidates(candidates: ResolvedStreamCandidate[]): ResolvedStreamCandidate[] {
+  const out: ResolvedStreamCandidate[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates || []) {
+    if (!c || typeof c.url !== 'string') continue;
+    const cleanUrl = c.url.trim();
+    if (!cleanUrl || /[?&]token=$/i.test(cleanUrl) || seen.has(cleanUrl)) continue;
+    seen.add(cleanUrl);
+    out.push({ ...c, url: cleanUrl });
+  }
+  return out;
+}
+
 function upsertSyncedBatch(
   course: NormalizedCourse,
   tree: any[],
@@ -624,23 +761,23 @@ function upsertSyncedBatch(
     ...(existing?.videoStreams || {})
   };
   for (const [assetKey, streamEntry] of Object.entries(streamMap)) {
+    const cleanIncoming = sanitizeStreamCandidates(streamEntry.candidates);
     const prev = mergedStreams[assetKey];
     if (!prev) {
-      mergedStreams[assetKey] = streamEntry;
+      mergedStreams[assetKey] = { ...streamEntry, candidates: cleanIncoming };
     } else {
-      const candidateUrls = new Set(prev.candidates.map((c) => c.url));
-      const combined = [...prev.candidates];
-      for (const c of streamEntry.candidates) {
-        if (!candidateUrls.has(c.url)) {
-          candidateUrls.add(c.url);
-          combined.push(c);
-        }
-      }
+      const cleanPrev = sanitizeStreamCandidates(prev.candidates);
+      const combined = streamEntry.resolvedFromDetails && !prev.resolvedFromDetails
+        ? sanitizeStreamCandidates([...cleanIncoming, ...cleanPrev])
+        : sanitizeStreamCandidates([...cleanPrev, ...cleanIncoming]);
       mergedStreams[assetKey] = {
         title: streamEntry.title || prev.title,
         ytFlag: streamEntry.ytFlag ?? prev.ytFlag,
         candidates: combined,
-        updatedAt: Date.now()
+        updatedAt: Date.now(),
+        resolvedFromDetails: Boolean(streamEntry.resolvedFromDetails || prev.resolvedFromDetails),
+        cookieHeader: streamEntry.cookieHeader || prev.cookieHeader,
+        freeFlag: streamEntry.freeFlag ?? prev.freeFlag
       };
     }
   }
@@ -798,39 +935,51 @@ function registerAppxItemsToMedia(
     const ytFlag = Number(item.ytFlag || item.ytFlagWeb || 0);
 
     const streamCandidates = extractCandidatesFromAppxItem(item);
+    const cookieHeader = extractAppxCookieHeader(item);
+    const freeFlag = item.free_flag !== undefined ? String(item.free_flag) : undefined;
     const pdf1 = sanitizeHttpUrl(decryptAppxField(item.pdf_link) || item.pdf_link);
     const pdf2 = sanitizeHttpUrl(decryptAppxField(item.pdf_link2) || item.pdf_link2);
 
+    const hasVideoIdRef =
+      Boolean(itemId) &&
+      (materialType === 'VIDEO' || materialType === 'LIVE_STREAM' || materialType === '');
     const hasVideoLink =
-      streamCandidates.length > 0 &&
-      (materialType !== 'PDF' ||
-        streamCandidates.some((c) => c.stream_type === 'hls' || c.stream_type === 'mp4' || c.stream_type === 'youtube'));
+      (streamCandidates.length > 0 &&
+        (materialType !== 'PDF' ||
+          streamCandidates.some((c) => c.stream_type === 'hls' || c.stream_type === 'mp4' || c.stream_type === 'youtube'))) ||
+      (hasVideoIdRef &&
+        Boolean(item.media_id || item.video_key || item.video_player_token || item.file_link || item.download_link));
 
-    if (hasVideoLink && materialType !== 'PDF') {
+    if (hasVideoLink && materialType !== 'PDF' && materialType !== 'TEST') {
       const assetKey = itemId
         ? `parmar:${courseId}:${itemId}:${subjectId || item.subject || '0'}:${topicId || item.topic || '0'}:${ytFlag}`
-        : streamCandidates[0].url;
+        : streamCandidates[0]?.url || '';
 
-      const streamEntry: StoredVideoStream = {
-        title,
-        ytFlag,
-        candidates: streamCandidates,
-        updatedAt: Date.now()
-      };
+      if (assetKey) {
+        const streamEntry: StoredVideoStream = {
+          title,
+          ytFlag,
+          candidates: streamCandidates,
+          updatedAt: Date.now(),
+          resolvedFromDetails: false,
+          ...(cookieHeader ? { cookieHeader } : {}),
+          ...(freeFlag !== undefined ? { freeFlag } : {})
+        };
 
-      if (itemId) {
-        videoStreamCache.set(assetKey, {
-          ...streamEntry,
-          expiresAt: Date.now() + 30 * 60 * 1000
-        });
-        if (streamCollector) {
-          streamCollector[assetKey] = streamEntry;
+        if (itemId && streamCandidates.length > 0) {
+          videoStreamCache.set(assetKey, {
+            ...streamEntry,
+            expiresAt: Date.now() + 30 * 60 * 1000
+          });
+          if (streamCollector) {
+            streamCollector[assetKey] = streamEntry;
+          }
         }
-      }
 
-      if (!seenVideoAssets.has(assetKey)) {
-        seenVideoAssets.add(assetKey);
-        videos.push({ title, asset: assetKey });
+        if (!seenVideoAssets.has(assetKey)) {
+          seenVideoAssets.add(assetKey);
+          videos.push({ title, asset: assetKey });
+        }
       }
     }
 
@@ -1118,7 +1267,7 @@ async function syncSingleCourseFull(
     ),
     fetchJsonWithTimeout(
       `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
-      { headers: APPX_BASE_HEADERS },
+      { headers: buildAppxAuthHeaders(token, userId) },
       9000
     ),
     buildAuthenticatedTree(courseId, token, userId, streamCollector)
@@ -1239,7 +1388,7 @@ async function handleCourseDetail(courseId: string, token: string | null, userId
     ),
     fetchJsonWithTimeout(
       `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
-      { headers: APPX_BASE_HEADERS },
+      { headers: buildAppxAuthHeaders(token, userId) },
       9000
     ),
     getAllMergedCourses(token, userId)
@@ -1332,11 +1481,228 @@ async function handleCourseDetail(courseId: string, token: string | null, userId
   return { statusCode: 200, data: payload };
 }
 
+function getUpstreamReferersForTarget(target: URL, explicitPdfHint = false): string[] {
+  const lower = target.href.toLowerCase();
+  const isPdf =
+    explicitPdfHint ||
+    target.pathname.toLowerCase().endsWith('.pdf') ||
+    lower.includes('static-db-v2') ||
+    lower.includes('pdfweb') ||
+    lower.includes('appx-pdf-keyset');
+
+  if (isPdf) {
+    return [
+      'https://pdfweb.classx.co.in/',
+      'https://parmaracademy.in/'
+    ];
+  }
+
+  return [
+    'https://parmaracademy.in/',
+    'https://appx-play.akamai.net.in/',
+    'https://player.appx.co.in/',
+    'https://pdfweb.classx.co.in/'
+  ];
+}
+
+async function fetchUpstreamMediaWithFallback(
+  target: URL,
+  options: {
+    method?: 'GET' | 'HEAD';
+    range?: string;
+    userAgent?: string;
+    cookieHeader?: string;
+    timeoutMs?: number;
+  } = {}
+): Promise<Response | null> {
+  const method = options.method || 'GET';
+  const referers = getUpstreamReferersForTarget(target);
+  const timeoutMs = options.timeoutMs || 15000;
+
+  let lastResponse: Response | null = null;
+  for (let i = 0; i < referers.length; i++) {
+    const ref = referers[i];
+    const headers: Record<string, string> = {
+      Referer: ref,
+      'User-Agent':
+        options.userAgent ||
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+    };
+    if (options.range) {
+      headers.Range = options.range;
+    }
+    if (options.cookieHeader) {
+      headers.Cookie = options.cookieHeader;
+    }
+
+    try {
+      const upstream = await fetch(target.href, {
+        method,
+        headers,
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (upstream.ok || upstream.status === 206) {
+        return upstream;
+      }
+      lastResponse = upstream;
+      // Only retry alternate Referer on 403/404 edge-cache rejection
+      if (upstream.status !== 403 && upstream.status !== 404) {
+        return upstream;
+      }
+    } catch {
+      // Try next referer
+    }
+  }
+  return lastResponse;
+}
+
+async function probeCandidatePlayability(
+  candidate: ResolvedStreamCandidate,
+  cookieHeader?: string
+): Promise<boolean> {
+  if (candidate.stream_type === 'youtube') return true;
+  const parsed = validateSafeProxyUrl(candidate.url);
+  if (!parsed) return false;
+  try {
+    const res = await fetchUpstreamMediaWithFallback(parsed, {
+      method: candidate.stream_type === 'hls' || candidate.stream_type === 'direct' ? 'GET' : 'HEAD',
+      range: candidate.stream_type === 'mp4' ? 'bytes=0-0' : undefined,
+      cookieHeader,
+      timeoutMs: 3200
+    });
+    if (!res) return false;
+    return res.ok || res.status === 206;
+  } catch {
+    return false;
+  }
+}
+
+async function orderCandidatesByReachability(
+  candidates: ResolvedStreamCandidate[],
+  cookieHeader?: string
+): Promise<{ ordered: ResolvedStreamCandidate[]; anyVerified: boolean }> {
+  if (candidates.length === 0) return { ordered: [], anyVerified: false };
+  const head = candidates.slice(0, 8);
+  const tail = candidates.slice(8);
+  const checks = await Promise.all(
+    head.map((c) => probeCandidatePlayability(c, cookieHeader).catch(() => false))
+  );
+  const verified: ResolvedStreamCandidate[] = [];
+  const unverified: ResolvedStreamCandidate[] = [];
+  head.forEach((c, idx) => {
+    if (checks[idx]) verified.push(c);
+    else unverified.push(c);
+  });
+  return {
+    ordered: [...verified, ...unverified, ...tail],
+    anyVerified: verified.length > 0
+  };
+}
+
+async function fetchLiveVideoCandidatesFromParmar(
+  courseId: string,
+  videoId: string,
+  ytFlag: number,
+  token: string,
+  userId: string
+): Promise<{
+  candidates: ResolvedStreamCandidate[];
+  title?: string;
+  cookieHeader?: string;
+  freeFlag?: string;
+} | null> {
+  const authHeaders = buildAppxAuthHeaders(token, userId);
+  let vidObj: any = null;
+
+  for (const folderWise of ['0', '1']) {
+    const detailRes = await fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
+      { headers: authHeaders },
+      9000
+    );
+    if (detailRes?.data) {
+      const parsed = Array.isArray(detailRes.data) ? detailRes.data[0] : detailRes.data;
+      if (parsed && typeof parsed === 'object') {
+        vidObj = parsed;
+        break;
+      }
+    }
+  }
+
+  if (!vidObj) return null;
+
+  const extraCandidates: ResolvedStreamCandidate[] = [];
+  const mediaId = String(decryptAppxField(vidObj.media_id) || vidObj.media_id || '').trim();
+  const videoKey = String(decryptAppxField(vidObj.video_key) || vidObj.video_key || '').trim();
+
+  if (mediaId && !videoKey) {
+    const hlsMediaRes = await fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/getHlsQualtiesFromMediaId?media_id=${encodeURIComponent(mediaId)}`,
+      { headers: authHeaders },
+      7000
+    );
+    const rawMediaData = hlsMediaRes?.data;
+    if (typeof rawMediaData === 'string') {
+      const qualities = parseHlsQualitiesFromPlaylist(rawMediaData);
+      for (const q of qualities) {
+        const cls = classifyPlayableUrl(q.path, 0);
+        if (cls) extraCandidates.push({ ...cls, quality: q.quality });
+      }
+      if (qualities.length === 0) {
+        const cls = classifyPlayableUrl(decryptAppxField(rawMediaData) || rawMediaData, 0);
+        if (cls) extraCandidates.push(cls);
+      }
+    } else if (Array.isArray(rawMediaData)) {
+      for (const q of rawMediaData) {
+        const decPath = decryptAppxField(q?.path || q?.url) || String(q?.path || q?.url || '');
+        const cls = classifyPlayableUrl(decPath, 0);
+        if (cls) extraCandidates.push({ ...cls, quality: String(q?.quality || 'HLS') });
+      }
+    }
+  }
+
+  if (videoKey) {
+    for (const folderWise of ['0', '1']) {
+      const drmRes = await fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/get_mpd_drm_links?videoid=${encodeURIComponent(videoId)}&folder_wise_course=${folderWise}`,
+        { headers: authHeaders },
+        7000
+      );
+      if (Array.isArray(drmRes?.data) && drmRes.data.length > 0) {
+        for (const dItem of drmRes.data) {
+          const decPath = decryptAppxField(dItem?.path) || String(dItem?.path || '');
+          const cls = classifyPlayableUrl(decPath, 0);
+          if (cls) extraCandidates.push({ ...cls, quality: String(dItem?.quality || 'Stream') });
+        }
+        break;
+      }
+    }
+  }
+
+  const baseCandidates = extractCandidatesFromAppxItem(vidObj);
+  const seen = new Set(baseCandidates.map((c) => c.url));
+  const combined = [...baseCandidates];
+  for (const ec of extraCandidates) {
+    if (!seen.has(ec.url)) {
+      seen.add(ec.url);
+      combined.push(ec);
+    }
+  }
+
+  return {
+    candidates: combined,
+    title: String(vidObj.Title || vidObj.title || '').trim() || undefined,
+    cookieHeader: extractAppxCookieHeader(vidObj),
+    freeFlag: vidObj.free_flag !== undefined ? String(vidObj.free_flag) : undefined
+  };
+}
+
 async function resolveVideoStream(
   assetId: string,
   title: string,
   token: string | null,
-  userId: string | null
+  userId: string | null,
+  forceRefresh = false
 ) {
   const cleanAsset = assetId.trim();
   const cleanTitle = title.trim() || 'L2R STUDY Lecture';
@@ -1363,27 +1729,6 @@ async function resolveVideoStream(
     }
   }
 
-  // 2. Check server in-memory stream cache
-  const cached = videoStreamCache.get(cleanAsset);
-  if (cached && Date.now() < cached.expiresAt && cached.candidates.length > 0) {
-    const playback = buildClientPlaybackUrls(cached.candidates);
-    return {
-      statusCode: 200,
-      payload: {
-        status: 'success',
-        code: 200,
-        action: 'get_video_url',
-        asset_id: cleanAsset,
-        stream_type: playback.primaryType,
-        video_url: playback.primaryUrl,
-        embed_url: playback.primaryUrl,
-        fallback_urls: playback.fallbackUrls,
-        title: cleanTitle || cached.title
-      }
-    };
-  }
-
-  // 3. Check permanent synced_batches.json store FIRST (universal access even after original user logs out!)
   if (cleanAsset.startsWith('parmar:')) {
     const parts = cleanAsset.split(':');
     const courseId = parts[1] || '';
@@ -1392,49 +1737,72 @@ async function resolveVideoStream(
     const topicId = parts[4] || '';
     const ytFlag = Number(parts[5] || '0');
 
-    const storedStream = syncedDb.batches[courseId]?.videoStreams?.[cleanAsset];
-    if (storedStream && storedStream.candidates.length > 0) {
-      videoStreamCache.set(cleanAsset, {
-        ...storedStream,
-        expiresAt: Date.now() + 30 * 60 * 1000
-      });
-      const playback = buildClientPlaybackUrls(storedStream.candidates);
-      return {
-        statusCode: 200,
-        payload: {
-          status: 'success',
-          code: 200,
-          action: 'get_video_url',
-          asset_id: cleanAsset,
-          stream_type: playback.primaryType,
-          video_url: playback.primaryUrl,
-          embed_url: playback.primaryUrl,
-          fallback_urls: playback.fallbackUrls,
-          title: cleanTitle || storedStream.title
-        }
-      };
+    const memCached = videoStreamCache.get(cleanAsset);
+    const dbStored = syncedDb.batches[courseId]?.videoStreams?.[cleanAsset];
+    const existingEntry: StoredVideoStream | null =
+      (memCached && Date.now() < memCached.expiresAt ? memCached : null) || dbStored || null;
+
+    const existingCandidates = existingEntry ? sanitizeStreamCandidates(existingEntry.candidates) : [];
+
+    // 2. Use cached/stored stream immediately ONLY if it is already verified or doesn't need fresh authenticated detail upgrade
+    const shouldUpgradeWithDetails =
+      Boolean(token && userId && courseId && videoId && videoId !== 'demo') &&
+      (forceRefresh || !existingEntry || !existingEntry.resolvedFromDetails);
+
+    if (existingEntry && existingCandidates.length > 0 && !shouldUpgradeWithDetails) {
+      const probed = await orderCandidatesByReachability(
+        existingCandidates,
+        existingEntry.cookieHeader
+      );
+      // If cached authenticated stream expired/died and user is signed in, fall through to live refresh
+      const staleAuthStream =
+        !probed.anyVerified && Boolean(token && userId && courseId && videoId && videoId !== 'demo');
+      const unauthenticatedNeedsLogin = !probed.anyVerified && !token;
+
+      if (!staleAuthStream && !unauthenticatedNeedsLogin) {
+        const playback = buildClientPlaybackUrls(probed.ordered, existingEntry.cookieHeader);
+        return {
+          statusCode: 200,
+          payload: {
+            status: 'success',
+            code: 200,
+            action: 'get_video_url',
+            asset_id: cleanAsset,
+            stream_type: playback.primaryType,
+            video_url: playback.primaryUrl,
+            embed_url: playback.primaryUrl,
+            fallback_urls: playback.fallbackUrls,
+            title: cleanTitle || existingEntry.title
+          }
+        };
+      }
     }
 
-    // 4. Fallback to live Parmar API resolution (authenticated or public demo)
+    // 3. Live Parmar API resolution (calls fetchVideoDetailsById for both demo & enrolled lectures when signed in)
     let candidates: ResolvedStreamCandidate[] = [];
-    let resolvedTitle = cleanTitle;
+    let resolvedTitle = existingEntry?.title || cleanTitle;
+    let resolvedCookieHeader = existingEntry?.cookieHeader;
+    let resolvedFromDetails = false;
+    let resolvedFreeFlag = existingEntry?.freeFlag;
 
     if (token && userId && courseId && videoId && videoId !== 'demo') {
       const authHeaders = buildAppxAuthHeaders(token, userId);
-      const detailRes = await fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=0`,
-        { headers: authHeaders },
-        9000
+      const liveDetails = await fetchLiveVideoCandidatesFromParmar(
+        courseId,
+        videoId,
+        ytFlag,
+        token,
+        userId
       );
-      if (detailRes?.data) {
-        const vidObj = Array.isArray(detailRes.data) ? detailRes.data[0] : detailRes.data;
-        if (vidObj) {
-          resolvedTitle = String(vidObj.Title || vidObj.title || resolvedTitle).trim();
-          candidates = extractCandidatesFromAppxItem(vidObj);
-        }
+      if (liveDetails && liveDetails.candidates.length > 0) {
+        candidates = liveDetails.candidates;
+        resolvedTitle = liveDetails.title || resolvedTitle;
+        resolvedCookieHeader = liveDetails.cookieHeader || resolvedCookieHeader;
+        resolvedFreeFlag = liveDetails.freeFlag ?? resolvedFreeFlag;
+        resolvedFromDetails = true;
       }
 
-      if (candidates.length === 0 && subjectId) {
+      if (candidates.length === 0 && subjectId && subjectId !== '0') {
         const topicItemsRes = await fetchJsonWithTimeout(
           `${PARMAR_API_BASE}/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId || '-1')}&conceptid=-1&start=-1`,
           { headers: authHeaders },
@@ -1444,6 +1812,8 @@ async function resolveVideoStream(
         if (match) {
           resolvedTitle = String(match.Title || match.title || resolvedTitle).trim();
           candidates = extractCandidatesFromAppxItem(match);
+          resolvedCookieHeader = extractAppxCookieHeader(match) || resolvedCookieHeader;
+          if (candidates.length > 0) resolvedFromDetails = true;
         }
       }
     }
@@ -1451,22 +1821,63 @@ async function resolveVideoStream(
     if (candidates.length === 0 && courseId) {
       const freeRes = await fetchJsonWithTimeout(
         `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
-        { headers: APPX_BASE_HEADERS },
+        { headers: buildAppxAuthHeaders(token, userId) },
         9000
       );
       const match = (freeRes?.data || []).find((it: any) => String(it?.id) === videoId);
       if (match) {
         resolvedTitle = String(match.Title || match.title || resolvedTitle).trim();
         candidates = extractCandidatesFromAppxItem(match);
+        resolvedCookieHeader = extractAppxCookieHeader(match) || resolvedCookieHeader;
+        if (match.free_flag !== undefined) resolvedFreeFlag = String(match.free_flag);
       }
     }
 
+    if (candidates.length === 0 && videoId === 'demo' && courseId) {
+      const cbRes = await fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(courseId)}`,
+        { headers: buildAppxAuthHeaders(token, userId) },
+        9000
+      );
+      const rawCourse = Array.isArray(cbRes?.data) ? cbRes.data[0] : cbRes?.data;
+      const demoRaw = decryptAppxField(rawCourse?.course_demo_video) || rawCourse?.course_demo_video;
+      if (typeof demoRaw === 'string' && demoRaw.trim()) {
+        const cls = classifyPlayableUrl(demoRaw.trim());
+        if (cls) candidates = [cls];
+      }
+    }
+
+    // Merge with any previously stored valid candidates (keep fresh authenticated candidates ahead of stale ones)
+    if (existingCandidates.length > 0) {
+      candidates = sanitizeStreamCandidates([...candidates, ...existingCandidates]);
+    } else {
+      candidates = sanitizeStreamCandidates(candidates);
+    }
+
     if (candidates.length > 0) {
+      const probed = await orderCandidatesByReachability(candidates, resolvedCookieHeader);
+      if (!probed.anyVerified && !token) {
+        return {
+          statusCode: 401,
+          payload: {
+            status: 'error',
+            code: 401,
+            requiresAuth: true,
+            error: 'Please sign in with your Parmar Academy account to load this lecture stream.',
+            asset_id: cleanAsset,
+            title: resolvedTitle
+          }
+        };
+      }
+
       const streamEntry: StoredVideoStream = {
         title: resolvedTitle,
         ytFlag,
-        candidates,
-        updatedAt: Date.now()
+        candidates: probed.ordered,
+        updatedAt: Date.now(),
+        resolvedFromDetails: Boolean(resolvedFromDetails || existingEntry?.resolvedFromDetails),
+        ...(resolvedCookieHeader ? { cookieHeader: resolvedCookieHeader } : {}),
+        ...(resolvedFreeFlag !== undefined ? { freeFlag: resolvedFreeFlag } : {})
       };
       videoStreamCache.set(cleanAsset, {
         ...streamEntry,
@@ -1479,7 +1890,7 @@ async function resolveVideoStream(
         saveSyncedDb();
       }
 
-      const playback = buildClientPlaybackUrls(candidates);
+      const playback = buildClientPlaybackUrls(probed.ordered, resolvedCookieHeader);
       return {
         statusCode: 200,
         payload: {
@@ -1800,40 +2211,38 @@ app.get('/api/course/:id', async (req, res) => {
 app.get('/api/video', async (req, res) => {
   const assetId = String(req.query.asset || '').trim();
   const title = String(req.query.title || '').trim();
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
   if (!assetId) {
     return res.status(400).json({ status: 'error', error: 'asset query param is required' });
   }
 
   const { token, userId } = extractAuthContext(req);
-  const resolved = await resolveVideoStream(assetId, title, token, userId);
+  const resolved = await resolveVideoStream(assetId, title, token, userId, forceRefresh);
   return res.status(resolved.statusCode).json(resolved.payload);
 });
 
-// 9. Same-origin HLS / MP4 / PDF proxy (fixes CORS & Referer restrictions for smooth in-app playback)
+// 9. Same-origin HLS / MP4 / PDF proxy (fixes CORS, Edge-Cache-Cookie & Referer restrictions for smooth in-app playback)
 app.get('/api/stream-proxy', async (req, res) => {
   const target = validateSafeProxyUrl(req.query.url);
   if (!target) {
     return res.status(400).json({ error: 'Invalid stream URL' });
   }
 
-  try {
-    const upstreamHeaders: Record<string, string> = {
-      Referer: 'https://parmaracademy.in/',
-      Origin: 'https://parmaracademy.in',
-      'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0'
-    };
-    if (typeof req.headers.range === 'string') {
-      upstreamHeaders.Range = req.headers.range;
-    }
+  const sk = typeof req.query.sk === 'string' ? req.query.sk.trim() : '';
+  const authCtx = sk ? streamProxyAuthMap.get(sk) : undefined;
+  const cookieHeader = authCtx && authCtx.expiresAt > Date.now() ? authCtx.cookieHeader : undefined;
 
-    const upstream = await fetch(target.href, {
+  try {
+    const upstream = await fetchUpstreamMediaWithFallback(target, {
       method: 'GET',
-      headers: upstreamHeaders,
-      signal: AbortSignal.timeout(15000)
+      range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+      cookieHeader,
+      timeoutMs: 15000
     });
 
-    if (!upstream.ok && upstream.status !== 206) {
-      return res.status(upstream.status).send('Upstream media unavailable');
+    if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+      return res.status(upstream?.status || 502).send('Upstream media unavailable');
     }
 
     const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
@@ -1847,10 +2256,11 @@ app.get('/api/stream-proxy', async (req, res) => {
     if (isPlaylist) {
       const text = await upstream.text();
       const baseHref = upstream.url || target.href;
+      const skSuffix = sk ? `&sk=${encodeURIComponent(sk)}` : '';
       const rewriteUri = (rawUri: string) => {
         try {
           const abs = new URL(rawUri, baseHref).href;
-          return `/api/stream-proxy?url=${encodeURIComponent(abs)}`;
+          return `/api/stream-proxy?url=${encodeURIComponent(abs)}${skSuffix}`;
         } catch {
           return rawUri;
         }

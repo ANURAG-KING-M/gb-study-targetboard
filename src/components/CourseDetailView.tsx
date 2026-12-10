@@ -131,7 +131,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         }
       }, 50);
     }
-  }, [activeVideo?.assetId, activeVideo?.embedUrl, activeVideo?.error]);
+  }, [activeVideo?.assetId, activeVideo?.embedUrl, activeVideo?.error, activeVideo?.loading]);
 
   const tree = detailData?.tree || [];
 
