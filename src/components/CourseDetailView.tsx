@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Folder,
   ChevronRight,
+  ChevronDown,
   Video,
   FileText,
   Play,
@@ -22,8 +23,8 @@ import {
   ExternalLink,
   RotateCw,
   Calendar,
-  Clock,
-  Bell
+  Bell,
+  CheckCircle2
 } from 'lucide-react';
 import {
   Course,
@@ -64,6 +65,66 @@ interface CourseDetailViewProps {
   hasPrev?: boolean;
 }
 
+const DEFAULT_BATCH_THUMB = 'https://i.ibb.co/GfN6H9cB/IMG-20261128-091909-354.jpg';
+
+const MediaThumb: React.FC<{
+  src?: string;
+  fallbackSrc?: string;
+  alt: string;
+  kind?: 'batch' | 'folder' | 'lecture' | 'live';
+  className?: string;
+}> = ({ src, fallbackSrc, alt, kind = 'lecture', className = '' }) => {
+  const [primaryFailed, setPrimaryFailed] = useState(false);
+  const [fallbackFailed, setFallbackFailed] = useState(false);
+
+  useEffect(() => {
+    setPrimaryFailed(false);
+    setFallbackFailed(false);
+  }, [src, fallbackSrc]);
+
+  const activeUrl =
+    !primaryFailed && src
+      ? src
+      : !fallbackFailed && fallbackSrc
+      ? fallbackSrc
+      : '';
+
+  if (!activeUrl) {
+    return (
+      <div
+        className={`w-full h-full bg-gradient-to-br from-zinc-900 via-zinc-950 to-black flex flex-col items-center justify-center text-zinc-500 ${className}`}
+      >
+        {kind === 'folder' ? (
+          <Folder className="w-6 h-6 text-amber-400/80" />
+        ) : kind === 'live' ? (
+          <Radio className="w-6 h-6 text-rose-400/80" />
+        ) : kind === 'batch' ? (
+          <BookOpen className="w-7 h-7 text-amber-400/80" />
+        ) : (
+          <Video className="w-6 h-6 text-zinc-400" />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={activeUrl}
+      alt={alt}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      className={`w-full h-full object-cover object-center ${className}`}
+      onError={() => {
+        if (!primaryFailed && src) {
+          setPrimaryFailed(true);
+        } else {
+          setFallbackFailed(true);
+        }
+      }}
+    />
+  );
+};
+
 function getRecursiveStats(node: TreeNode): { videos: number; pdfs: number; tests: number; subfolders: number } {
   let videos = node.videos?.length || 0;
   let pdfs = node.pdfs?.length || 0;
@@ -82,21 +143,50 @@ function getRecursiveStats(node: TreeNode): { videos: number; pdfs: number; test
   return { videos, pdfs, tests, subfolders };
 }
 
+function getTreeTotals(nodes: TreeNode[]): { folders: number; videos: number; pdfs: number } {
+  let folders = 0;
+  let videos = 0;
+  let pdfs = 0;
+  for (const node of nodes || []) {
+    folders++;
+    videos += node.videos?.length || 0;
+    pdfs += node.pdfs?.length || 0;
+    if (node.children?.length) {
+      const sub = getTreeTotals(node.children);
+      folders += sub.folders;
+      videos += sub.videos;
+      pdfs += sub.pdfs;
+    }
+  }
+  return { folders, videos, pdfs };
+}
+
+function findNodeThumbnail(node: TreeNode): string | undefined {
+  if (node.thumbnail) return node.thumbnail;
+  const vidThumb = node.videos?.find((v) => v.thumbnail)?.thumbnail;
+  if (vidThumb) return vidThumb;
+  for (const child of node.children || []) {
+    const subThumb = findNodeThumbnail(child);
+    if (subThumb) return subThumb;
+  }
+  return undefined;
+}
+
 function formatFolderSubtitle(node: TreeNode): string {
   const stats = getRecursiveStats(node);
   const parts: string[] = [];
-  if (stats.videos > 0) parts.push(`${stats.videos} videos`);
-  if (stats.pdfs > 0) parts.push(`${stats.pdfs} notes`);
+  if (stats.videos > 0) parts.push(`${stats.videos} Lecture${stats.videos === 1 ? '' : 's'}`);
+  if (stats.pdfs > 0) parts.push(`${stats.pdfs} Note${stats.pdfs === 1 ? '' : 's'}`);
   if (parts.length === 0 && (node.children?.length || 0) > 0) {
-    parts.push(`${node.children!.length} folders`);
+    parts.push(`${node.children!.length} Chapter${node.children!.length === 1 ? '' : 's'}`);
   }
   if (parts.length === 0 && node.total_items) {
-    parts.push(`${node.total_items} items`);
+    parts.push(`${node.total_items} Items`);
   }
   if (parts.length === 0) {
     parts.push('Open folder');
   }
-  return parts.join(' • ');
+  return parts.join(' · ');
 }
 
 export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
@@ -131,12 +221,32 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   const [mediaTab, setMediaTab] = useState<'videos' | 'pdfs'>('videos');
   const [localSearch, setLocalSearch] = useState<string>('');
   const [playerError, setPlayerError] = useState<string>('');
+  const [showBatchDetails, setShowBatchDetails] = useState<boolean>(false);
+
+  const displayCourse: Course = useMemo(() => {
+    if (!detailData?.course) return course;
+    return {
+      ...course,
+      ...detailData.course,
+      thumbnail: detailData.course.thumbnail || course.thumbnail,
+      features:
+        Array.isArray(detailData.course.features) && detailData.course.features.length > 0
+          ? detailData.course.features
+          : course.features,
+      description: detailData.course.description || course.description,
+      validity: detailData.course.validity || course.validity,
+      group: detailData.course.group || course.group
+    };
+  }, [course, detailData?.course]);
+
+  const batchFallbackThumb = displayCourse.thumbnail || DEFAULT_BATCH_THUMB;
 
   // Reset folder drill-down when switching batches
   useEffect(() => {
     setFolderPathIds([]);
     setSectionTab('content');
     setLocalSearch('');
+    setShowBatchDetails(false);
   }, [course.id]);
 
   // Auto-scroll smoothly to inline video player when lecture starts
@@ -168,6 +278,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   }, [tree, folderPathIds]);
 
   const currentFolder = pathNodes.length > 0 ? pathNodes[pathNodes.length - 1] : null;
+  const currentFolderThumb = useMemo(
+    () => (currentFolder ? findNodeThumbnail(currentFolder) : undefined) || batchFallbackThumb,
+    [currentFolder, batchFallbackThumb]
+  );
   const visibleSubfolders = currentFolder ? currentFolder.children || [] : tree;
   const currentVideos = currentFolder?.videos || [];
   const currentPdfs = currentFolder?.pdfs || [];
@@ -181,12 +295,24 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
     }
   }, [currentFolder?.id, currentVideos.length, currentPdfs.length]);
 
+  const treeTotals = useMemo(() => getTreeTotals(tree), [tree]);
+  const totalVideosCount = Math.max(displayCourse.total_videos || 0, treeTotals.videos);
+  const totalPdfsCount = Math.max(displayCourse.total_pdfs || 0, treeTotals.pdfs);
+  const totalFoldersCount = Math.max(displayCourse.total_folders || 0, treeTotals.folders);
+
   // Flatten live lectures and PDFs across the batch tree for Live / PDF tabs
   const { liveLectures, allPdfs, searchResults } = useMemo(() => {
-    const lives: Array<{ video: LectureVideo; chapter: string }> = [];
+    const lives: Array<{
+      video: LectureVideo;
+      chapter: string;
+      liveStatus?: 'live' | 'upcoming' | 'recorded';
+      dateAndTime?: string;
+      duration?: string;
+      pdfLink?: string;
+    }> = [];
     const pdfs: Array<{ pdf: LecturePdf; chapter: string }> = [];
     const matchedFolders: Array<{ node: TreeNode; pathIds: string[]; pathLabel: string }> = [];
-    const matchedVideos: Array<{ video: LectureVideo; chapter: string }> = [];
+    const matchedVideos: Array<{ video: LectureVideo; chapter: string; fallbackThumb?: string }> = [];
     const matchedPdfs: Array<{ pdf: LecturePdf; chapter: string }> = [];
 
     const q = localSearch.trim().toLowerCase();
@@ -196,6 +322,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         const nextIds = [...ancestorIds, node.id];
         const nextNames = [...ancestorNames, node.name];
         const chapterLabel = nextNames.join(' › ');
+        const nodeThumb = findNodeThumbnail(node);
 
         if (q && node.name.toLowerCase().includes(q)) {
           matchedFolders.push({ node, pathIds: nextIds, pathLabel: chapterLabel });
@@ -203,10 +330,17 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
 
         for (const v of node.videos || []) {
           if (v.isLive || /\blive\b|लाइव/i.test(v.title)) {
-            lives.push({ video: v, chapter: chapterLabel });
+            lives.push({
+              video: { ...v, thumbnail: v.thumbnail || nodeThumb },
+              chapter: chapterLabel,
+              liveStatus: v.isLive ? 'live' : 'recorded',
+              dateAndTime: v.dateAndTime,
+              duration: v.duration,
+              pdfLink: v.pdfLink
+            });
           }
           if (q && v.title.toLowerCase().includes(q)) {
-            matchedVideos.push({ video: v, chapter: chapterLabel });
+            matchedVideos.push({ video: v, chapter: chapterLabel, fallbackThumb: nodeThumb });
           }
         }
 
@@ -242,11 +376,15 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
           title: lc.title,
           asset: lc.asset,
           isLive: lc.isLive,
+          thumbnail: lc.thumbnail,
+          duration: lc.duration,
+          dateAndTime: lc.dateAndTime,
+          pdfLink: lc.pdfLink,
           streamUrl: lc.streamUrl,
           streamType: lc.streamType,
           fallbackUrls: lc.fallbackUrls
         },
-        chapter: lc.courseName || course.name,
+        chapter: lc.courseName || displayCourse.name,
         liveStatus: lc.liveStatus,
         dateAndTime: lc.dateAndTime,
         duration: lc.duration,
@@ -260,7 +398,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
       allPdfs: pdfs,
       searchResults: { matchedFolders, matchedVideos, matchedPdfs }
     };
-  }, [tree, localSearch, detailData?.liveClasses, course.name]);
+  }, [tree, localSearch, detailData?.liveClasses, displayCourse.name]);
 
   const handleOpenFolder = (node: TreeNode) => {
     setFolderPathIds((prev) => [...prev, node.id]);
@@ -280,14 +418,176 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
     }
   };
 
-  const currentChapterTitle = pathNodes.map((n) => n.name).join(' > ') || course.name;
+  const currentChapterTitle = pathNodes.map((n) => n.name).join(' > ') || displayCourse.name;
+
+  const renderLectureRow = (
+    video: LectureVideo,
+    chapterTitle: string,
+    indexNum: number,
+    options?: {
+      fallbackThumb?: string;
+      liveStatus?: 'live' | 'upcoming' | 'recorded';
+      subtitleOverride?: string;
+    }
+  ) => {
+    const isCurrent = activeVideo?.assetId === video.asset;
+    const isLiveNow = options?.liveStatus === 'live' || Boolean(video.isLive);
+    const isUpcoming = options?.liveStatus === 'upcoming';
+    const thumbFallback = options?.fallbackThumb || currentFolderThumb || batchFallbackThumb;
+    const metaSegments: string[] = [];
+
+    if (isLiveNow) metaSegments.push('LIVE');
+    else if (isUpcoming) metaSegments.push('UPCOMING');
+    else if (video.isDemo) metaSegments.push('Free Demo');
+    else metaSegments.push('Video');
+
+    metaSegments.push(`Lecture #${indexNum}`);
+    if (video.dateAndTime) metaSegments.push(video.dateAndTime);
+    else if (options?.subtitleOverride) metaSegments.push(options.subtitleOverride);
+
+    return (
+      <div
+        key={`${video.asset}_${indexNum}`}
+        onClick={() => onPlayVideo(video, chapterTitle, indexNum)}
+        className={`oled-row rounded-2xl p-2.5 sm:p-3 flex items-stretch gap-3 sm:gap-4 cursor-pointer group ${
+          isCurrent ? 'border-amber-400/60 bg-[#15130d]' : ''
+        }`}
+      >
+        {/* Real 16:9 Parmar Lecture Thumbnail Photo */}
+        <div
+          className={`relative w-32 sm:w-44 aspect-video rounded-xl overflow-hidden bg-zinc-950 border shrink-0 ${
+            isCurrent ? 'border-amber-400/70' : 'border-white/10 group-hover:border-white/25'
+          }`}
+        >
+          <MediaThumb
+            src={video.thumbnail}
+            fallbackSrc={thumbFallback}
+            alt={video.title}
+            kind={isLiveNow ? 'live' : 'lecture'}
+            className="transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+
+          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+
+          {/* Status overlay on top-left only for active LIVE / UPCOMING sessions */}
+          {(isLiveNow || isUpcoming) && (
+            <span
+              className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
+                isLiveNow ? 'bg-rose-600 text-white' : 'bg-amber-400 text-black'
+              }`}
+            >
+              {isLiveNow ? 'LIVE' : 'UPCOMING'}
+            </span>
+          )}
+
+          {/* Bottom-right duration timestamp */}
+          {video.duration && (
+            <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/85 text-zinc-100 text-[10px] font-semibold tabular-nums">
+              {video.duration}
+            </span>
+          )}
+
+          {/* Subtle bottom-left play / playing circle */}
+          <div
+            className={`absolute bottom-1.5 left-1.5 w-6 h-6 rounded-full flex items-center justify-center transition ${
+              isCurrent
+                ? 'bg-amber-400 text-black'
+                : 'bg-black/75 text-white border border-white/25 group-hover:bg-white group-hover:text-black'
+            }`}
+          >
+            {isCurrent ? (
+              <Volume2 className="w-3 h-3" />
+            ) : (
+              <Play className="w-3 h-3 fill-current ml-0.5" />
+            )}
+          </div>
+        </div>
+
+        {/* Right Content Column: Clean Unboxed Metadata + 2-Line Title + Watch & Notes PDF Actions */}
+        <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5 gap-2">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-medium">
+              {metaSegments.map((seg, sIdx) => (
+                <React.Fragment key={`${seg}_${sIdx}`}>
+                  {sIdx > 0 && <span className="text-zinc-600">·</span>}
+                  <span
+                    className={
+                      seg === 'LIVE'
+                        ? 'text-rose-400 font-semibold'
+                        : seg === 'UPCOMING' || seg === 'Free Demo'
+                        ? 'text-amber-400 font-semibold'
+                        : sIdx === 0
+                        ? 'text-sky-400 font-semibold'
+                        : 'text-zinc-400 truncate max-w-[200px]'
+                    }
+                  >
+                    {seg}
+                  </span>
+                </React.Fragment>
+              ))}
+            </div>
+
+            <h4
+              className={`text-sm sm:text-[15px] font-semibold leading-snug line-clamp-2 ${
+                isCurrent ? 'text-amber-300' : 'text-white group-hover:text-amber-100'
+              }`}
+            >
+              {video.title}
+            </h4>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPlayVideo(video, chapterTitle, indexNum);
+              }}
+              className={`min-h-[34px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                isCurrent ? 'bg-amber-400 text-black' : 'btn-white-primary'
+              }`}
+            >
+              {isCurrent ? (
+                <Volume2 className="w-3.5 h-3.5" />
+              ) : (
+                <Play className="w-3 h-3 fill-current" />
+              )}
+              <span>{isCurrent ? 'Playing' : 'Watch'}</span>
+            </button>
+
+            {video.pdfLink && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onViewPdf(
+                    {
+                      title: `${video.title} - Class Notes`,
+                      link: video.pdfLink,
+                      dateAndTime: video.dateAndTime
+                    },
+                    chapterTitle,
+                    indexNum
+                  );
+                }}
+                className="min-h-[34px] px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Notes PDF</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 pb-12">
-      {/* Compact Sticky Batch Header matching Screenshot 1 */}
+      {/* Compact Sticky Batch Header */}
       <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/10">
         <div className="max-w-5xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               onClick={() => {
                 if (folderPathIds.length > 0 && sectionTab === 'content' && !localSearch) {
@@ -296,21 +596,30 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   onBack();
                 }
               }}
-              className="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded-xl text-white hover:bg-zinc-900 transition cursor-pointer shrink-0"
+              className="min-w-[40px] min-h-[40px] -ml-1.5 flex items-center justify-center rounded-xl text-white hover:bg-zinc-900 transition cursor-pointer shrink-0"
               title={folderPathIds.length > 0 ? 'Go Back' : 'Back to All Batches'}
               aria-label="Back"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
 
+            <div className="w-8 h-8 rounded-lg overflow-hidden bg-zinc-900 border border-white/15 shrink-0">
+              <MediaThumb
+                src={currentFolder?.thumbnail || displayCourse.thumbnail}
+                fallbackSrc={DEFAULT_BATCH_THUMB}
+                alt={currentFolder ? currentFolder.name : displayCourse.name}
+                kind="batch"
+              />
+            </div>
+
             <h1 className="text-[15px] sm:text-lg font-semibold text-white font-heading truncate">
-              {currentFolder ? currentFolder.name : course.name}
+              {currentFolder ? currentFolder.name : displayCourse.name}
             </h1>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
             <button
-              onClick={() => onToggleSave(course)}
+              onClick={() => onToggleSave(displayCourse)}
               className={`min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl transition cursor-pointer ${
                 isSaved ? 'text-amber-400 hover:bg-zinc-900' : 'text-zinc-400 hover:text-white hover:bg-zinc-900'
               }`}
@@ -336,46 +645,176 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
       </header>
 
       <div className="max-w-5xl mx-auto px-3.5 sm:px-6 pt-4 space-y-5">
-        {/* 3-Tab Segmented Switcher: Live | Content | Test */}
+        {/* Parmar Academy Real Batch Poster & Identity Overview */}
+        {pathNodes.length === 0 && !activeVideo?.assetId ? (
+          <section className="rounded-2xl bg-[#09090b] border border-white/10 p-3.5 sm:p-5">
+            <div className="grid grid-cols-1 sm:grid-cols-[240px_1fr] lg:grid-cols-[300px_1fr] gap-4 sm:gap-5 items-start">
+              {/* Batch Real Cover Photo */}
+              <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-black border border-white/15">
+                <MediaThumb
+                  src={displayCourse.thumbnail}
+                  fallbackSrc={DEFAULT_BATCH_THUMB}
+                  alt={displayCourse.name}
+                  kind="batch"
+                />
+              </div>
+
+              {/* Batch Identity, Validity, Counts & Features */}
+              <div className="min-w-0 space-y-2.5">
+                <div className="flex items-center gap-2 flex-wrap text-[11px] font-semibold tracking-wider uppercase text-amber-400/90">
+                  <span>Parmar Academy</span>
+                  {displayCourse.group && (
+                    <>
+                      <span className="text-zinc-600">·</span>
+                      <span className="text-zinc-300">{displayCourse.group}</span>
+                    </>
+                  )}
+                  {displayCourse.validity && (
+                    <>
+                      <span className="text-zinc-600">·</span>
+                      <span className="text-emerald-400">Validity: {displayCourse.validity}</span>
+                    </>
+                  )}
+                </div>
+
+                <h2 className="text-base sm:text-xl font-bold text-white font-heading leading-snug">
+                  {displayCourse.name}
+                </h2>
+
+                <div className="flex items-center flex-wrap gap-x-4 gap-y-1.5 text-xs sm:text-sm text-zinc-300 tabular-nums">
+                  {totalVideosCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Video className="w-3.5 h-3.5 text-amber-400" />
+                      <span>{totalVideosCount} Lectures</span>
+                    </span>
+                  )}
+                  {totalPdfsCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 text-sky-400" />
+                      <span>{totalPdfsCount} Notes PDF</span>
+                    </span>
+                  )}
+                  {totalFoldersCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Folder className="w-3.5 h-3.5 text-zinc-400" />
+                      <span>{totalFoldersCount} Chapters</span>
+                    </span>
+                  )}
+                  {displayCourse.teacherName && (
+                    <span className="inline-flex items-center gap-1.5 text-zinc-400">
+                      <span>By {displayCourse.teacherName}</span>
+                    </span>
+                  )}
+                </div>
+
+                {Array.isArray(displayCourse.features) && displayCourse.features.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                    {displayCourse.features.slice(0, 4).map((feat, fIdx) => (
+                      <div key={fIdx} className="flex items-start gap-1.5 text-xs text-zinc-300 min-w-0">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                        <span className="line-clamp-1">{feat}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {displayCourse.description && (
+                  <div className="pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowBatchDetails((prev) => !prev)}
+                      className="text-xs font-medium text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>{showBatchDetails ? 'Hide Batch Overview' : 'About This Batch'}</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform ${showBatchDetails ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                    {showBatchDetails && (
+                      <p className="mt-2 text-xs text-zinc-400 leading-relaxed whitespace-pre-line">
+                        {displayCourse.description}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        ) : (
+          /* Compact Batch Identity Strip inside nested folders or active playback */
+          <div className="rounded-xl bg-[#09090b] border border-white/10 px-3 py-2 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-12 aspect-video rounded-lg overflow-hidden bg-black border border-white/10 shrink-0">
+                <MediaThumb
+                  src={displayCourse.thumbnail}
+                  fallbackSrc={DEFAULT_BATCH_THUMB}
+                  alt={displayCourse.name}
+                  kind="batch"
+                />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-white truncate">{displayCourse.name}</p>
+                <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+                  {[
+                    displayCourse.group,
+                    totalVideosCount > 0 ? `${totalVideosCount} Lectures` : '',
+                    totalPdfsCount > 0 ? `${totalPdfsCount} Notes` : '',
+                    displayCourse.validity ? `Valid: ${displayCourse.validity}` : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 3-Tab Segmented Switcher: Live | Content | PDF */}
         <div className="bg-[#0a0a0d] border border-white/10 rounded-xl p-1 grid grid-cols-3 gap-1">
           <button
             onClick={() => setSectionTab('live')}
-            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
               sectionTab === 'live'
                 ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
                 : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
             }`}
           >
-            <Radio className="w-4 h-4 text-rose-400" />
+            <Radio className="w-4 h-4 text-rose-400 shrink-0" />
             <span>Live</span>
+            {liveLectures.length > 0 && (
+              <span className="text-[11px] text-zinc-400 tabular-nums">({liveLectures.length})</span>
+            )}
           </button>
 
           <button
             onClick={() => setSectionTab('content')}
-            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
               sectionTab === 'content'
                 ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
                 : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
             }`}
           >
-            <Folder className="w-4 h-4 text-amber-400" />
+            <Folder className="w-4 h-4 text-amber-400 shrink-0" />
             <span>Content</span>
           </button>
 
           <button
             onClick={() => setSectionTab('pdf')}
-            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer ${
+            className={`min-h-[40px] rounded-lg text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
               sectionTab === 'pdf'
                 ? 'bg-[#1a1a1f] border border-white/15 text-white font-semibold'
                 : 'text-zinc-400 hover:text-zinc-200 border border-transparent font-medium'
             }`}
           >
-            <FileText className="w-4 h-4 text-sky-400" />
+            <FileText className="w-4 h-4 text-sky-400 shrink-0" />
             <span>PDF</span>
+            {allPdfs.length > 0 && (
+              <span className="text-[11px] text-zinc-400 tabular-nums">({allPdfs.length})</span>
+            )}
           </button>
         </div>
 
-        {/* INLINE VIDEO PLAYER (Preserved identically with OLED chrome) */}
+        {/* INLINE VIDEO PLAYER */}
         {activeVideo && activeVideo.assetId && (() => {
           const rawSrc = (activeVideo.embedUrl || activeVideo.videoUrl || '').trim();
           const playerSrc =
@@ -397,10 +836,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               <div className="px-4 py-3 bg-[#0d0d10] border-b border-white/10 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 text-xs text-zinc-400">
-                    <span className="font-semibold text-amber-400">
+                    <span className="font-semibold text-amber-400 tabular-nums">
                       {activeVideo.index ? `Lecture #${activeVideo.index}` : 'Now Playing'}
                     </span>
-                    <span className="truncate">{activeVideo.courseTitle || course.name}</span>
+                    <span className="truncate">{activeVideo.courseTitle || displayCourse.name}</span>
                   </div>
                   <h3 className="text-sm sm:text-base font-semibold text-white font-heading truncate mt-0.5">
                     {activeVideo.title}
@@ -411,7 +850,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   {onExpandVideoModal && (
                     <button
                       onClick={onExpandVideoModal}
-                      className="min-h-[36px] px-3 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                      className="min-h-[36px] px-3 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                       title="Expand to Theater Player"
                     >
                       <Maximize2 className="w-3.5 h-3.5" />
@@ -421,7 +860,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   {hasPrev && onPrevLecture && (
                     <button
                       onClick={onPrevLecture}
-                      className="min-h-[36px] px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1 cursor-pointer transition"
+                      className="min-h-[36px] px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
                     >
                       <ChevronLeft className="w-4 h-4" />
                       <span className="hidden sm:inline">Prev</span>
@@ -430,7 +869,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   {hasNext && onNextLecture && (
                     <button
                       onClick={onNextLecture}
-                      className="min-h-[36px] px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1 cursor-pointer transition"
+                      className="min-h-[36px] px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1 cursor-pointer transition whitespace-nowrap"
                     >
                       <span className="hidden sm:inline">Next</span>
                       <ChevronRight className="w-4 h-4" />
@@ -545,75 +984,20 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         ) : sectionTab === 'live' ? (
           /* LIVE TAB */
           <div className="space-y-4">
-            <div className="flex items-center gap-2 text-rose-400 text-sm font-semibold">
+            <div className="flex items-center gap-2 text-rose-400 text-sm font-semibold tabular-nums">
               <Radio className="w-4 h-4" />
-              <span>Live &amp; Streamed Sessions ({liveLectures.length})</span>
+              <span>Live &amp; Recent Sessions ({liveLectures.length})</span>
             </div>
 
             {liveLectures.length > 0 ? (
               <div className="space-y-2.5">
-                {liveLectures.map((item, idx) => {
-                  const isCurrent = activeVideo?.assetId === item.video.asset;
-                  return (
-                    <div
-                      key={`${item.video.asset}_${idx}`}
-                      onClick={() => onPlayVideo(item.video, item.chapter, idx + 1)}
-                      className={`oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer ${
-                        isCurrent ? 'border-amber-400/50 bg-[#15130d]' : ''
-                      }`}
-                    >
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-rose-950/70 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
-                          <Radio className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {item.liveStatus === 'live' && (
-                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold uppercase tracking-wider">
-                                LIVE
-                              </span>
-                            )}
-                            {item.liveStatus === 'upcoming' && (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black text-[10px] font-bold uppercase tracking-wider">
-                                UPCOMING
-                              </span>
-                            )}
-                            {item.dateAndTime && (
-                              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
-                                <Clock className="w-3 h-3" />
-                                <span>{item.dateAndTime}</span>
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-sm font-semibold text-white truncate mt-0.5">{item.video.title}</p>
-                          <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {item.pdfLink && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onViewPdf(
-                                { title: `${item.video.title} - Notes`, link: item.pdfLink },
-                                item.chapter,
-                                idx + 1
-                              );
-                            }}
-                            className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-zinc-200 text-xs font-semibold cursor-pointer hidden sm:inline-flex"
-                          >
-                            PDF
-                          </button>
-                        )}
-                        <button className="btn-white-primary px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer">
-                          <Play className="w-3 h-3 fill-current" />
-                          <span>{isCurrent ? 'Playing' : 'Watch'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                {liveLectures.map((item, idx) =>
+                  renderLectureRow(item.video, item.chapter, idx + 1, {
+                    fallbackThumb: item.video.thumbnail || batchFallbackThumb,
+                    liveStatus: item.liveStatus,
+                    subtitleOverride: item.chapter
+                  })
+                )}
               </div>
             ) : (
               <div className="p-8 text-center rounded-2xl oled-card space-y-3">
@@ -634,7 +1018,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
 
             {Array.isArray(detailData?.dailyUpdates) && detailData.dailyUpdates.length > 0 && (
               <div className="pt-2 space-y-2.5">
-                <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold tabular-nums">
                   <Bell className="w-4 h-4" />
                   <span>Batch Announcements &amp; Updates ({detailData.dailyUpdates.length})</span>
                 </div>
@@ -643,7 +1027,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
                       <span className="font-semibold text-amber-400">{notice.author || 'Parmar Academy'}</span>
                       {notice.addedOn && (
-                        <span className="inline-flex items-center gap-1">
+                        <span className="inline-flex items-center gap-1 tabular-nums">
                           <Calendar className="w-3 h-3" />
                           <span>{notice.addedOn}</span>
                         </span>
@@ -679,7 +1063,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         ) : sectionTab === 'pdf' ? (
           /* PDF TAB */
           <div className="space-y-3">
-            <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold">
+            <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold tabular-nums">
               <FileText className="w-4 h-4" />
               <span>PDF Notes ({allPdfs.length})</span>
             </div>
@@ -693,18 +1077,20 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-10 h-10 rounded-xl bg-sky-950/70 border border-sky-500/30 text-sky-400 flex items-center justify-center shrink-0">
-                        <FileText className="w-4 h-4" />
+                      <div className="w-11 h-11 rounded-xl bg-sky-950/70 border border-sky-500/30 text-sky-400 flex items-center justify-center shrink-0">
+                        <FileText className="w-5 h-5" />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-white truncate">
+                        <p className="text-sm font-semibold text-white line-clamp-2 leading-snug">
                           {item.pdf.title}
                         </p>
-                        <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
+                        <p className="text-xs text-zinc-400 truncate mt-0.5">
+                          {[item.chapter, item.pdf.dateAndTime].filter(Boolean).join(' · ')}
+                        </p>
                       </div>
                     </div>
 
-                    <button className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold shrink-0 flex items-center gap-1 cursor-pointer">
+                    <button className="min-h-[36px] px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold shrink-0 flex items-center gap-1 cursor-pointer whitespace-nowrap">
                       <span>Read</span>
                       <ChevronRight className="w-3.5 h-3.5" />
                     </button>
@@ -722,7 +1108,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
             )}
           </div>
         ) : (
-          /* CONTENT TAB (Matches Screenshot 1 Folder List + Drill-Down) */
+          /* CONTENT TAB */
           <div className="space-y-5">
             {/* Breadcrumb bar when inside a subfolder */}
             {pathNodes.length > 0 && !localSearch && (
@@ -787,80 +1173,69 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               <div className="space-y-5">
                 {searchResults.matchedFolders.length > 0 && (
                   <div className="space-y-2.5">
-                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold tabular-nums">
                       <Folder className="w-4 h-4" />
                       <span>Folders ({searchResults.matchedFolders.length})</span>
                     </div>
-                    {searchResults.matchedFolders.map((item) => (
-                      <div
-                        key={item.node.id}
-                        onClick={() => {
-                          setLocalSearch('');
-                          setFolderPathIds(item.pathIds);
-                          onOpenFolder?.(item.node);
-                        }}
-                        className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
-                      >
-                        <div className="flex items-center gap-3.5 min-w-0">
-                          <div className="w-11 h-11 rounded-xl bg-[#221a09] border border-[#4a3810] text-[#eab308] flex items-center justify-center shrink-0">
-                            <Folder className="w-5 h-5" />
-                          </div>
-                          <div className="min-w-0">
-                            <h4 className="text-[15px] font-semibold text-white truncate">
-                              {item.node.name}
-                            </h4>
-                            <p className="text-xs text-zinc-400 truncate mt-0.5">
-                              {item.pathLabel}
-                            </p>
-                          </div>
-                        </div>
-                        <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {searchResults.matchedVideos.length > 0 && (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
-                      <Video className="w-4 h-4 text-amber-400" />
-                      <span>Videos ({searchResults.matchedVideos.length})</span>
-                    </div>
-                    {searchResults.matchedVideos.map((item, idx) => {
-                      const isCurrent = activeVideo?.assetId === item.video.asset;
+                    {searchResults.matchedFolders.map((item) => {
+                      const folderThumb = findNodeThumbnail(item.node);
                       return (
                         <div
-                          key={`${item.video.asset}_${idx}`}
-                          onClick={() => onPlayVideo(item.video, item.chapter, idx + 1)}
-                          className={`oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer ${
-                            isCurrent ? 'border-amber-400/50 bg-[#15130d]' : ''
-                          }`}
+                          key={item.node.id}
+                          onClick={() => {
+                            setLocalSearch('');
+                            setFolderPathIds(item.pathIds);
+                            onOpenFolder?.(item.node);
+                          }}
+                          className="oled-row rounded-2xl p-2.5 sm:p-3 flex items-center justify-between gap-3 cursor-pointer group"
                         >
                           <div className="flex items-center gap-3 min-w-0">
-                            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                              isCurrent
-                                ? 'bg-white text-black'
-                                : 'bg-zinc-900 border border-white/10 text-zinc-300'
-                            }`}>
-                              {isCurrent ? <Volume2 className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+                            <div className="relative w-24 sm:w-28 aspect-video rounded-xl overflow-hidden bg-zinc-950 border border-white/10 shrink-0">
+                              <MediaThumb
+                                src={folderThumb}
+                                fallbackSrc={batchFallbackThumb}
+                                alt={item.node.name}
+                                kind="folder"
+                              />
+                              <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+                              <span className="absolute bottom-1 left-1.5 inline-flex items-center justify-center w-5 h-5 rounded-md bg-black/80 border border-amber-400/40 text-amber-400">
+                                <Folder className="w-3 h-3" />
+                              </span>
                             </div>
                             <div className="min-w-0">
-                              <p className="text-sm font-medium text-white truncate">{item.video.title}</p>
-                              <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
+                              <h4 className="text-sm sm:text-[15px] font-semibold text-white line-clamp-2 leading-snug">
+                                {item.node.name}
+                              </h4>
+                              <p className="text-xs text-zinc-400 truncate mt-0.5">
+                                {item.pathLabel}
+                              </p>
                             </div>
                           </div>
-                          <span className="btn-white-primary px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0">
-                            {isCurrent ? 'Playing' : 'Play'}
-                          </span>
+                          <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
                         </div>
                       );
                     })}
                   </div>
                 )}
 
+                {searchResults.matchedVideos.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold tabular-nums">
+                      <Video className="w-4 h-4 text-amber-400" />
+                      <span>Lectures ({searchResults.matchedVideos.length})</span>
+                    </div>
+                    {searchResults.matchedVideos.map((item, idx) =>
+                      renderLectureRow(item.video, item.chapter, idx + 1, {
+                        fallbackThumb: item.fallbackThumb || batchFallbackThumb,
+                        subtitleOverride: item.chapter
+                      })
+                    )}
+                  </div>
+                )}
+
                 {searchResults.matchedPdfs.length > 0 && (
                   <div className="space-y-2.5">
-                    <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                    <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold tabular-nums">
                       <FileText className="w-4 h-4 text-emerald-400" />
                       <span>PDF Notes ({searchResults.matchedPdfs.length})</span>
                     </div>
@@ -875,11 +1250,11 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                             <FileText className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
-                            <p className="text-sm font-medium text-white truncate">{item.pdf.title}</p>
+                            <p className="text-sm font-medium text-white line-clamp-2 leading-snug">{item.pdf.title}</p>
                             <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
                           </div>
                         </div>
-                        <span className="px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/10 text-zinc-200 text-xs font-semibold shrink-0">
+                        <span className="min-h-[34px] px-3.5 py-2 rounded-xl bg-zinc-900 border border-white/10 text-zinc-200 text-xs font-semibold shrink-0 inline-flex items-center whitespace-nowrap">
                           Read
                         </span>
                       </div>
@@ -899,38 +1274,53 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               </div>
             ) : tree.length > 0 ? (
               <div className="space-y-5">
-                {/* Subfolders List matching Screenshot 1 */}
+                {/* Subfolders / Subject & Chapter Cards with Real Parmar Photos */}
                 {visibleSubfolders.length > 0 && (
                   <div className="space-y-2.5">
-                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold tabular-nums">
                       <Folder className="w-4 h-4" />
-                      <span>Folders ({visibleSubfolders.length})</span>
+                      <span>
+                        {pathNodes.length === 0 ? 'Subjects & Modules' : 'Folders'} ({visibleSubfolders.length})
+                      </span>
                     </div>
 
                     <div className="space-y-2.5">
-                      {visibleSubfolders.map((node) => (
-                        <button
-                          key={node.id}
-                          onClick={() => handleOpenFolder(node)}
-                          className="w-full text-left oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer min-h-[68px]"
-                        >
-                          <div className="flex items-center gap-3.5 min-w-0">
-                            <div className="w-11 h-11 rounded-xl bg-[#221a09] border border-[#4a3810] text-[#eab308] flex items-center justify-center shrink-0">
-                              <Folder className="w-5 h-5" />
+                      {visibleSubfolders.map((node) => {
+                        const nodeThumb = findNodeThumbnail(node);
+                        return (
+                          <button
+                            key={node.id}
+                            onClick={() => handleOpenFolder(node)}
+                            className="w-full text-left oled-row rounded-2xl p-2.5 sm:p-3 flex items-center justify-between gap-3 cursor-pointer group"
+                          >
+                            <div className="flex items-center gap-3 sm:gap-3.5 min-w-0">
+                              <div className="relative w-24 sm:w-28 aspect-video rounded-xl overflow-hidden bg-zinc-950 border border-white/10 group-hover:border-amber-400/40 shrink-0 transition">
+                                <MediaThumb
+                                  src={nodeThumb}
+                                  fallbackSrc={batchFallbackThumb}
+                                  alt={node.name}
+                                  kind="folder"
+                                  className="transition-transform duration-300 group-hover:scale-[1.03]"
+                                />
+                                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent" />
+                                <span className="absolute bottom-1 left-1.5 inline-flex items-center justify-center w-5 h-5 rounded-md bg-black/80 border border-amber-400/40 text-amber-400">
+                                  <Folder className="w-3 h-3" />
+                                </span>
+                              </div>
+                              <div className="min-w-0">
+                                <h4 className="text-sm sm:text-[15px] font-semibold text-white font-heading line-clamp-2 leading-snug group-hover:text-amber-100">
+                                  {node.name}
+                                </h4>
+                                <p className="text-xs text-zinc-400 mt-1 truncate tabular-nums">
+                                  {formatFolderSubtitle(node)}
+                                </p>
+                              </div>
                             </div>
-                            <div className="min-w-0">
-                              <h4 className="text-[15px] font-semibold text-white font-heading truncate">
-                                {node.name}
-                              </h4>
-                              <p className="text-xs text-zinc-400 mt-0.5 truncate">
-                                {formatFolderSubtitle(node)}
-                              </p>
-                            </div>
-                          </div>
 
-                          <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
-                        </button>
-                      ))}
+                            <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-white shrink-0 transition" />
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -942,83 +1332,43 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                       <div className="bg-[#0a0a0d] border border-white/10 rounded-xl p-1 grid grid-cols-2 gap-1 max-w-sm">
                         <button
                           onClick={() => setMediaTab('videos')}
-                          className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                          className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition cursor-pointer tabular-nums ${
                             mediaTab === 'videos'
                               ? 'bg-[#1a1a1f] border border-white/15 text-white'
                               : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
                           }`}
                         >
-                          <Video className="w-3.5 h-3.5 text-amber-400" />
-                          <span>Videos ({currentVideos.length})</span>
+                          <Video className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span>Lectures ({currentVideos.length})</span>
                         </button>
                         <button
                           onClick={() => setMediaTab('pdfs')}
-                          className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                          className={`min-h-[38px] rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition cursor-pointer tabular-nums ${
                             mediaTab === 'pdfs'
                               ? 'bg-[#1a1a1f] border border-white/15 text-white'
                               : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
                           }`}
                         >
-                          <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                          <FileText className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                           <span>Notes ({currentPdfs.length})</span>
                         </button>
                       </div>
                     )}
 
-                    {/* Videos List */}
+                    {/* Lectures List matching Real Parmar Academy UI */}
                     {currentVideos.length > 0 && (mediaTab === 'videos' || currentPdfs.length === 0) && (
                       <div className="space-y-2.5">
                         {currentPdfs.length === 0 && (
-                          <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                          <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold tabular-nums">
                             <Video className="w-4 h-4 text-amber-400" />
                             <span>Lectures ({currentVideos.length})</span>
                           </div>
                         )}
-                        {currentVideos.map((video, vIdx) => {
-                          const isCurrent = activeVideo?.assetId === video.asset;
-                          return (
-                            <div
-                              key={`${video.asset}_${vIdx}`}
-                              onClick={() => onPlayVideo(video, currentChapterTitle, vIdx + 1)}
-                              className={`oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer ${
-                                isCurrent ? 'border-amber-400/50 bg-[#15130d]' : ''
-                              }`}
-                            >
-                              <div className="flex items-center gap-3.5 min-w-0">
-                                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition ${
-                                  isCurrent
-                                    ? 'bg-white text-black'
-                                    : 'bg-zinc-900 border border-white/10 text-zinc-300'
-                                }`}>
-                                  {isCurrent ? (
-                                    <Volume2 className="w-4 h-4" />
-                                  ) : (
-                                    <Play className="w-4 h-4 fill-current ml-0.5" />
-                                  )}
-                                </div>
-                                <div className="min-w-0">
-                                  <p className={`text-sm font-medium truncate ${
-                                    isCurrent ? 'text-amber-300 font-semibold' : 'text-white'
-                                  }`}>
-                                    {video.title}
-                                  </p>
-                                  <p className="text-xs text-zinc-400 mt-0.5">
-                                    Lecture #{vIdx + 1}
-                                  </p>
-                                </div>
-                              </div>
-
-                              <button className={`px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer ${
-                                isCurrent
-                                  ? 'bg-amber-400 text-black'
-                                  : 'btn-white-primary'
-                              }`}>
-                                <Play className="w-3 h-3 fill-current" />
-                                <span>{isCurrent ? 'Playing' : 'Play'}</span>
-                              </button>
-                            </div>
-                          );
-                        })}
+                        {currentVideos.map((video, vIdx) =>
+                          renderLectureRow(video, currentChapterTitle, vIdx + 1, {
+                            fallbackThumb: currentFolderThumb
+                          })
+                        )}
                       </div>
                     )}
 
@@ -1026,7 +1376,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     {currentPdfs.length > 0 && (mediaTab === 'pdfs' || currentVideos.length === 0) && (
                       <div className="space-y-2.5">
                         {currentVideos.length === 0 && (
-                          <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold">
+                          <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold tabular-nums">
                             <FileText className="w-4 h-4 text-emerald-400" />
                             <span>Panel Notes ({currentPdfs.length})</span>
                           </div>
@@ -1038,20 +1388,25 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                             className="oled-row rounded-2xl px-4 py-3 flex items-center justify-between gap-3 cursor-pointer"
                           >
                             <div className="flex items-center gap-3.5 min-w-0">
-                              <div className="w-10 h-10 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
-                                <FileText className="w-4 h-4" />
+                              <div className="w-11 h-11 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                                <FileText className="w-5 h-5" />
                               </div>
                               <div className="min-w-0">
-                                <p className="text-sm font-medium text-white truncate">
+                                <p className="text-sm font-medium text-white line-clamp-2 leading-snug">
                                   {pdf.title}
                                 </p>
-                                <p className="text-xs text-zinc-400 mt-0.5">
-                                  Panel Note #{pIdx + 1}
+                                <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
+                                  {[
+                                    `Panel Note #${pIdx + 1}`,
+                                    pdf.dateAndTime
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </p>
                               </div>
                             </div>
 
-                            <button className="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold shrink-0 flex items-center gap-1 cursor-pointer">
+                            <button className="min-h-[36px] px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold shrink-0 flex items-center gap-1 cursor-pointer whitespace-nowrap">
                               <span>Read</span>
                               <ChevronRight className="w-3.5 h-3.5" />
                             </button>
@@ -1158,9 +1513,9 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               </div>
             )}
 
-            {/* Useful Links Section matching bottom of Screenshot 1 */}
+            {/* Useful Links Section */}
             <div className="pt-2 space-y-2.5">
-              <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold">
+              <div className="flex items-center gap-2 text-sky-400 text-sm font-semibold tabular-nums">
                 <ExternalLink className="w-4 h-4" />
                 <span>Useful Links ({1 + (onJoinWhatsApp ? 1 : 0) + (onOpenLogin ? 1 : 0)})</span>
               </div>
@@ -1175,7 +1530,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   </div>
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-white">Telegram Channel</p>
-                    <p className="text-xs text-zinc-400 mt-0.5">Get batch updates & PDF alerts</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">Get batch updates &amp; PDF alerts</p>
                   </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />

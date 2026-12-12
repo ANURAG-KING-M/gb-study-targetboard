@@ -100,6 +100,7 @@ export const CourseCard: React.FC<CourseCardProps> = ({
               src={thumbnail}
               alt={course.name}
               loading="lazy"
+              referrerPolicy="no-referrer"
               className="w-full h-full object-cover object-center transition-transform duration-300 hover:scale-[1.02]"
               onError={(e) => {
                 (e.target as HTMLImageElement).src = DEFAULT_THUMB;
@@ -107,14 +108,19 @@ export const CourseCard: React.FC<CourseCardProps> = ({
             />
           </div>
 
-          {/* Centered Batch Title (counts hidden from front page cards) */}
-          <div className="text-center px-1">
+          {/* Centered Batch Title */}
+          <div className="text-center px-1 space-y-1">
             <h3
               onClick={() => onSelect(course)}
               className="text-[15px] sm:text-base font-semibold text-white font-heading hover:text-zinc-200 cursor-pointer line-clamp-2 leading-snug"
             >
               {course.name}
             </h3>
+            {course.validity && (
+              <p className="text-[11px] font-medium text-zinc-400 truncate">
+                Validity: {course.validity}
+              </p>
+            )}
           </div>
         </div>
 

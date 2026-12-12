@@ -142,38 +142,162 @@ export default function App() {
   const [canResend, setCanResend] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
 
-  const syncEnrolledBatchesAfterLogin = useCallback(async (token: string, userId?: string) => {
-    setSyncingBatches(true);
-    setSyncStatusText('Syncing all purchased batch folders, videos & PDFs in background...');
-    try {
-      const res = await fetch('/api/sync-batches', {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildAuthHeaders(token, userId),
-        signal: AbortSignal.timeout(120000)
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (data && Array.isArray(data.courses)) {
-          setCourses(data.courses);
-          try {
-            localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(data.courses));
-          } catch {}
-          const syncedCount = Number(data.syncedCount || 0);
-          setSyncStatusText(
-            syncedCount > 0
-              ? `Synced ${syncedCount} batch(es) and active session ready.`
-              : 'Catalog synced and ready for all users.'
-          );
-          return;
+  const syncPollSeqRef = useRef<number>(0);
+  const activeViewRef = useRef<'home' | 'course' | 'saved' | 'live' | 'updates'>('home');
+  const selectedCourseRef = useRef<Course | null>(null);
+  const setCourseDetailRef = useRef<React.Dispatch<React.SetStateAction<CourseDetailResponse | null>>>(() => {});
+
+  const refreshOpenCourseDuringSync = useCallback(
+    async (token: string, userId?: string, syncedIds?: string[], force = false) => {
+      const openCourse = selectedCourseRef.current;
+      if (activeViewRef.current !== 'course' || !openCourse?.id) return;
+      if (!force && syncedIds && !syncedIds.includes(openCourse.id)) return;
+      try {
+        const res = await fetch(`/api/course/${encodeURIComponent(openCourse.id)}`, {
+          credentials: 'include',
+          headers: buildAuthHeaders(token, userId)
+        });
+        if (!res.ok) return;
+        const detail: CourseDetailResponse = await res.json();
+        if (selectedCourseRef.current?.id === openCourse.id && detail) {
+          setCourseDetailRef.current(detail);
+          if (detail.course) {
+            setSelectedCourse((prev) =>
+              prev && prev.id === openCourse.id
+                ? { ...prev, ...detail.course, thumbnail: detail.course.thumbnail || prev.thumbnail }
+                : prev
+            );
+          }
+        }
+      } catch {
+        // Ignore transient poll refresh errors
+      }
+    },
+    []
+  );
+
+  const syncEnrolledBatchesAfterLogin = useCallback(
+    async (token: string, userId?: string, pollOnly = false) => {
+      const seq = ++syncPollSeqRef.current;
+      setSyncingBatches(true);
+      setSyncStatusText('Syncing all purchased batch folders, videos & PDFs...');
+      let lastSyncedCount = 0;
+
+      const applySyncCourses = (list: Course[]) => {
+        setCourses(list);
+        try {
+          localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(list));
+        } catch {}
+      };
+
+      const formatProgressText = (progress: any, fallbackSyncedCount: number): string => {
+        if (progress && Number(progress.totalBatches) > 0) {
+          const total = Number(progress.totalBatches);
+          const done = Number(progress.completedBatches || 0);
+          const vids = Number(progress.totalVideos || 0);
+          const pdfs = Number(progress.totalPdfs || 0);
+          const batchHint = progress.currentBatchName ? `: ${progress.currentBatchName}` : '';
+          return `Syncing batch ${done}/${total}${batchHint} (${vids} lectures, ${pdfs} PDFs)...`;
+        }
+        return fallbackSyncedCount > 0
+          ? `Syncing batches (${fallbackSyncedCount} completed)...`
+          : 'Discovering all purchased batches & lectures...';
+      };
+
+      try {
+        let shouldPoll = pollOnly;
+
+        if (!pollOnly) {
+          const res = await fetch('/api/sync-batches', {
+            method: 'POST',
+            credentials: 'include',
+            headers: buildAuthHeaders(token, userId),
+            signal: AbortSignal.timeout(30000)
+          });
+          if (syncPollSeqRef.current !== seq) return;
+
+          if (res.ok) {
+            const data = await res.json().catch(() => null);
+            if (data && Array.isArray(data.courses)) {
+              applySyncCourses(data.courses);
+            }
+            const syncedIds = Array.isArray(data?.syncedBatchIds) ? (data.syncedBatchIds as string[]) : [];
+            lastSyncedCount = syncedIds.length || Number(data?.syncedCount || 0);
+
+            if (data?.inProgress) {
+              shouldPoll = true;
+              setSyncStatusText(formatProgressText(data.progress, lastSyncedCount));
+              await refreshOpenCourseDuringSync(token, userId, syncedIds, false);
+            } else {
+              const p = data?.progress;
+              const vids = Number(p?.totalVideos || 0);
+              const pdfs = Number(p?.totalPdfs || 0);
+              const statsSuffix = vids > 0 || pdfs > 0 ? ` (${vids} lectures, ${pdfs} PDFs)` : '';
+              setSyncStatusText(
+                lastSyncedCount > 0
+                  ? `Synced ${lastSyncedCount} batch(es)${statsSuffix} — 100% ready.`
+                  : 'Catalog synced and ready for all users.'
+              );
+              await refreshOpenCourseDuringSync(token, userId, syncedIds, true);
+              return;
+            }
+          }
+        }
+
+        if (shouldPoll) {
+          for (let attempt = 0; attempt < 240; attempt++) {
+            await new Promise((r) => setTimeout(r, 2000));
+            if (syncPollSeqRef.current !== seq) return;
+
+            const statusRes = await fetch('/api/sync-status?includeCourses=1', {
+              method: 'GET',
+              credentials: 'include',
+              headers: buildAuthHeaders(token, userId),
+              signal: AbortSignal.timeout(15000)
+            }).catch(() => null);
+
+            if (!statusRes || !statusRes.ok) continue;
+            const statusData = await statusRes.json().catch(() => null);
+            if (!statusData || syncPollSeqRef.current !== seq) return;
+
+            if (Array.isArray(statusData.courses) && statusData.courses.length > 0) {
+              applySyncCourses(statusData.courses);
+            }
+
+            const p = statusData.progress;
+            const syncedIds = Array.isArray(p?.syncedBatchIds) ? (p.syncedBatchIds as string[]) : [];
+            if (syncedIds.length > lastSyncedCount) {
+              lastSyncedCount = syncedIds.length;
+              await refreshOpenCourseDuringSync(token, userId, syncedIds, false);
+            }
+
+            if (statusData.inProgress) {
+              setSyncStatusText(formatProgressText(p, lastSyncedCount));
+            } else {
+              const finalCount = syncedIds.length || Number(p?.completedBatches || lastSyncedCount || 0);
+              const vids = Number(p?.totalVideos || 0);
+              const pdfs = Number(p?.totalPdfs || 0);
+              const statsSuffix = vids > 0 || pdfs > 0 ? ` (${vids} lectures, ${pdfs} PDFs)` : '';
+              setSyncStatusText(
+                finalCount > 0
+                  ? `Synced ${finalCount} batch(es)${statsSuffix} — 100% ready.`
+                  : 'Catalog synced and ready for all users.'
+              );
+              await refreshOpenCourseDuringSync(token, userId, syncedIds, true);
+              return;
+            }
+          }
+        }
+      } catch {
+        // Fallback handled by loadCourses effect when authToken updates
+      } finally {
+        if (syncPollSeqRef.current === seq) {
+          setSyncingBatches(false);
         }
       }
-    } catch {
-      // Fallback handled by loadCourses effect when authToken updates
-    } finally {
-      setSyncingBatches(false);
-    }
-  }, []);
+    },
+    [refreshOpenCourseDuringSync]
+  );
 
   // Countdown timer for OTP
   useEffect(() => {
@@ -519,10 +643,11 @@ export default function App() {
         }
         setSyncStatusText(
           data.hydratedFromCloud
-            ? `Instant login via @${user.username} — cached batches ready.`
+            ? `Instant login via @${user.username} — checking latest batch lectures...`
             : 'Session restored from cloud.'
         );
         setShowLoginModal(false);
+        syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId, Boolean(data.syncStarted)).catch(() => {});
       } else {
         setAuthError('Unexpected response while signing in with PIN.');
       }
@@ -583,6 +708,8 @@ export default function App() {
   };
 
   const clearAuthSessionState = useCallback(() => {
+    syncPollSeqRef.current++;
+    setSyncingBatches(false);
     clearStoredAuthSession();
     setAuthToken(null);
     setIsAuthenticated(false);
@@ -648,6 +775,9 @@ export default function App() {
           if (user.username) setSetupPinUsername(user.username);
           setPhone(user.phone);
           setAuthStep('success');
+          if (user.accountType === 'parmar') {
+            syncEnrolledBatchesAfterLogin(String(payload.token), user.userId, false).catch(() => {});
+          }
         } else if (res.status === 401 && payload?.valid === false) {
           clearAuthSessionState();
         }
@@ -681,6 +811,12 @@ export default function App() {
   const [detailError, setDetailError] = useState<string>('');
   const [loadingFolder, setLoadingFolder] = useState<boolean>(false);
   const [folderError, setFolderError] = useState<string>('');
+
+  useEffect(() => {
+    activeViewRef.current = view;
+    selectedCourseRef.current = selectedCourse;
+    setCourseDetailRef.current = setCourseDetail;
+  }, [view, selectedCourse]);
 
   // Saved / Bookmarked courses in localStorage
   const [savedCourses, setSavedCourses] = useState<Course[]>(() => {
@@ -1435,7 +1571,7 @@ export default function App() {
         <div
           className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-black/95 backdrop-blur-md animate-in fade-in duration-200"
           onClick={() => {
-            if (!isAuthGateBlocked && !syncingBatches) setShowLoginModal(false);
+            if (!isAuthGateBlocked) setShowLoginModal(false);
           }}
         >
           <div
@@ -1444,7 +1580,7 @@ export default function App() {
           >
             {/* Modal Header */}
             <div className="relative px-6 pt-6 pb-4 bg-[#0d0d10] border-b border-white/10">
-              {!isAuthGateBlocked && !syncingBatches && (
+              {!isAuthGateBlocked && (
                 <button
                   onClick={() => setShowLoginModal(false)}
                   className="absolute top-5 right-5 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white border border-white/10 transition cursor-pointer"
@@ -1486,6 +1622,13 @@ export default function App() {
                       {syncStatusText || 'Fetching enrolled folders, video streams, and PDF notes into permanent storage...'}
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginModal(false)}
+                    className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs cursor-pointer"
+                  >
+                    Continue in Background
+                  </button>
                 </div>
               ) : currentUser && isAuthenticated && authToken ? (
                 <div className="text-center space-y-4 py-2">

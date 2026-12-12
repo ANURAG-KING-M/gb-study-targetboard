@@ -12,23 +12,29 @@ import {
 } from 'firebase/firestore';
 
 export const FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyCur7i-xG-8HpER-7O_Oh7r_ix4kBzicTk',
-  authDomain: 'rwa-d1778.firebaseapp.com',
-  projectId: 'rwa-d1778',
-  storageBucket: 'rwa-d1778.firebasestorage.app',
-  messagingSenderId: '475272819469',
-  appId: '1:475272819469:web:529a8ddca56d1091bcb644',
-  measurementId: 'G-EZE299NS2Y',
-  databaseURL: 'https://rwa-d1778-default-rtdb.firebaseio.com'
+  apiKey: process.env.FIREBASE_API_KEY?.trim() || '',
+  authDomain: process.env.FIREBASE_AUTH_DOMAIN?.trim() || '',
+  projectId: process.env.FIREBASE_PROJECT_ID?.trim() || '',
+  storageBucket: process.env.FIREBASE_STORAGE_BUCKET?.trim() || '',
+  messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID?.trim() || '',
+  appId: process.env.FIREBASE_APP_ID?.trim() || '',
+  measurementId: process.env.FIREBASE_MEASUREMENT_ID?.trim() || '',
+  databaseURL: process.env.FIREBASE_DATABASE_URL?.trim() || ''
 };
 
-const FIRESTORE_PROBE_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents/parmar_sessions/__probe__?key=${FIREBASE_CONFIG.apiKey}`;
+const isFirebaseConfigured = Boolean(FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.projectId);
+const FIRESTORE_PROBE_URL = isFirebaseConfigured
+  ? `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents/parmar_sessions/__probe__?key=${FIREBASE_CONFIG.apiKey}`
+  : '';
 const RTDB_BASE_URL = FIREBASE_CONFIG.databaseURL;
 
 let firebaseAppInstance: FirebaseApp | null = null;
 let firestoreInstance: Firestore | null = null;
 
 function getFirebaseServices(): { app: FirebaseApp; firestore: Firestore } {
+  if (!isFirebaseConfigured) {
+    throw new Error('Firebase is not configured');
+  }
   if (!firebaseAppInstance) {
     firebaseAppInstance = getApps().length > 0 ? getApp() : initializeApp(FIREBASE_CONFIG);
   }
@@ -43,6 +49,7 @@ let firestoreAvailableCache: { available: boolean; checkedAt: number } | null = 
 let firestoreProbePromise: Promise<boolean> | null = null;
 
 async function isFirestoreServiceAvailable(): Promise<boolean> {
+  if (!isFirebaseConfigured || !FIRESTORE_PROBE_URL) return false;
   const now = Date.now();
   if (firestoreAvailableCache && now - firestoreAvailableCache.checkedAt < 2 * 60 * 1000) {
     return firestoreAvailableCache.available;
@@ -92,6 +99,7 @@ function encodeRtdbKey(rawKey: string): string {
 }
 
 async function rtdbGet<T = any>(pathKey: string): Promise<T | null> {
+  if (!RTDB_BASE_URL) return null;
   try {
     const res = await fetch(`${RTDB_BASE_URL}/${pathKey}.json`, {
       method: 'GET',
@@ -106,6 +114,7 @@ async function rtdbGet<T = any>(pathKey: string): Promise<T | null> {
 }
 
 async function rtdbPut(pathKey: string, value: any): Promise<boolean> {
+  if (!RTDB_BASE_URL) return false;
   try {
     const clean = stripUndefined(value);
     const res = await fetch(`${RTDB_BASE_URL}/${pathKey}.json`, {
@@ -121,6 +130,7 @@ async function rtdbPut(pathKey: string, value: any): Promise<boolean> {
 }
 
 async function rtdbDelete(pathKey: string): Promise<boolean> {
+  if (!RTDB_BASE_URL) return false;
   try {
     const res = await fetch(`${RTDB_BASE_URL}/${pathKey}.json`, {
       method: 'DELETE',

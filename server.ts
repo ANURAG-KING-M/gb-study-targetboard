@@ -64,6 +64,8 @@ interface NormalizedCourse {
   total_content?: number;
   api_url?: string;
   thumbnail?: string;
+  examLogo?: string;
+  teacherName?: string;
   isPaid?: boolean;
   price?: number;
   mrp?: number;
@@ -89,6 +91,11 @@ interface StoredVideoStream {
   resolvedFromDetails?: boolean;
   cookieHeader?: string;
   freeFlag?: string;
+  thumbnail?: string;
+  duration?: string;
+  dateAndTime?: string;
+  pdfLink?: string;
+  isDemo?: boolean;
 }
 
 interface StoredBatchRecord {
@@ -167,11 +174,13 @@ function reconcileTreeWithStoredStreams(
   const streamEntries = Object.entries(videoStreams || {});
   if (streamEntries.length === 0) return nodes;
 
-  const byTopicKey = new Map<string, Array<{ title: string; asset: string; isLive?: boolean }>>();
-  const bySubjectKey = new Map<string, Array<{ title: string; asset: string; isLive?: boolean }>>();
+  const byTopicKey = new Map<string, Array<any>>();
+  const bySubjectKey = new Map<string, Array<any>>();
+  const streamByAsset = new Map<string, StoredVideoStream>();
 
   for (const [assetKey, entry] of streamEntries) {
     if (!assetKey.startsWith(`parmar:${courseId}:`)) continue;
+    streamByAsset.set(assetKey, entry);
     const parts = assetKey.split(':');
     const videoId = parts[2] || '';
     const subjectId = parts[3] || '';
@@ -180,7 +189,12 @@ function reconcileTreeWithStoredStreams(
     const videoObj = {
       title: entry.title || 'Lecture',
       asset: assetKey,
-      ...(/\blive\b|लाइव/i.test(entry.title || '') ? { isLive: true } : {})
+      ...(/\blive\b|लाइव/i.test(entry.title || '') ? { isLive: true } : {}),
+      ...(entry.isDemo ? { isDemo: true } : {}),
+      ...(entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
+      ...(entry.duration ? { duration: entry.duration } : {}),
+      ...(entry.dateAndTime ? { dateAndTime: entry.dateAndTime } : {}),
+      ...(entry.pdfLink ? { pdfLink: entry.pdfLink } : {})
     };
     if (subjectId && subjectId !== '0' && topicId && topicId !== '0' && topicId !== '-1') {
       const tKey = `top_${subjectId}_${topicId}`;
@@ -207,6 +221,20 @@ function reconcileTreeWithStoredStreams(
     return out;
   };
 
+  const enrichVideo = (v: any) => {
+    if (!v || !v.asset) return v;
+    const entry = streamByAsset.get(String(v.asset).trim());
+    if (!entry) return v;
+    return {
+      ...v,
+      ...(!v.thumbnail && entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
+      ...(!v.duration && entry.duration ? { duration: entry.duration } : {}),
+      ...(!v.dateAndTime && entry.dateAndTime ? { dateAndTime: entry.dateAndTime } : {}),
+      ...(!v.pdfLink && entry.pdfLink ? { pdfLink: entry.pdfLink } : {}),
+      ...(!v.isDemo && entry.isDemo ? { isDemo: true } : {})
+    };
+  };
+
   const attachedAssets = new Set<string>();
   const walk = (list: any[]): any[] =>
     list.map((node) => {
@@ -219,12 +247,18 @@ function reconcileTreeWithStoredStreams(
       } else if (bySubjectKey.has(nodeId) && children.length === 0) {
         videos = attachVideos(videos, bySubjectKey.get(nodeId)!);
       }
+      videos = videos.map(enrichVideo);
       for (const v of videos) {
         if (v?.asset) attachedAssets.add(String(v.asset).trim());
       }
       const pdfs = Array.isArray(node.pdfs) ? node.pdfs : [];
+      const derivedThumb =
+        node.thumbnail ||
+        videos.find((v: any) => v?.thumbnail)?.thumbnail ||
+        children.find((c: any) => c?.thumbnail)?.thumbnail;
       return {
         ...node,
+        ...(derivedThumb ? { thumbnail: derivedThumb } : {}),
         children,
         videos,
         pdfs,
@@ -276,6 +310,19 @@ function reconcileTreeWithStoredStreams(
   return reconciled;
 }
 
+function isPublicOnlyTree(nodes: any[]): boolean {
+  if (!Array.isArray(nodes) || nodes.length === 0) return true;
+  return nodes.every((node) => {
+    const id = String(node?.id || '');
+    return (
+      id.startsWith('parmar_free_videos_') ||
+      id.startsWith('parmar_free_pdfs_') ||
+      id.startsWith('parmar_overview_') ||
+      id.startsWith('parmar_public_folder_')
+    );
+  });
+}
+
 // Persistent in-memory + disk-backed datastore for all synced Parmar batches
 let syncedDb: SyncedDatabase = loadSyncedDb();
 
@@ -287,6 +334,12 @@ function loadSyncedDb(): SyncedDatabase {
         for (const [cid, record] of Object.entries<any>(raw.batches)) {
           if (record && Array.isArray(record.tree) && record.videoStreams) {
             record.tree = reconcileTreeWithStoredStreams(record.tree, record.videoStreams, cid);
+          }
+          if (record?.course) {
+            // Heal legacy entries that marked demo-only or partially-loaded trees as synced
+            if (isPublicOnlyTree(record.tree || []) || treeHasUnloadedFolders(record.tree || [])) {
+              record.course.synced = false;
+            }
           }
         }
         return {
@@ -333,10 +386,14 @@ async function hydrateSyncedDbFromCloud(force = false): Promise<void> {
           cloudRecord.videoStreams || {},
           cid
         );
+        const cloudIsFullySynced =
+          Boolean(cloudRecord.course?.synced) &&
+          !isPublicOnlyTree(reconciledCloudTree) &&
+          !treeHasUnloadedFolders(reconciledCloudTree);
 
         if (!local) {
           syncedDb.batches[cid] = {
-            course: cloudRecord.course,
+            course: { ...cloudRecord.course, synced: cloudIsFullySynced },
             tree: reconciledCloudTree,
             videoStreams: cloudRecord.videoStreams || {},
             syncedAt: cloudRecord.syncedAt || Date.now()
@@ -353,8 +410,13 @@ async function hydrateSyncedDbFromCloud(force = false): Promise<void> {
             mergedStreams,
             cid
           );
+          const mergedCourse = mergeCourseRecords(local.course, cloudRecord.course);
+          mergedCourse.synced =
+            (Boolean(local.course?.synced) || cloudIsFullySynced) &&
+            !isPublicOnlyTree(mergedTree) &&
+            !treeHasUnloadedFolders(mergedTree);
           syncedDb.batches[cid] = {
-            course: mergeCourseRecords(local.course, cloudRecord.course),
+            course: mergedCourse,
             tree: mergedTree,
             videoStreams: mergedStreams,
             syncedAt: Math.max(local.syncedAt || 0, cloudRecord.syncedAt || 0)
@@ -1356,6 +1418,9 @@ function normalizeParmarCourse(raw: any, extras: Partial<NormalizedCourse> = {})
     sanitizeHttpUrl(raw?.course_thumbnail || raw?.thumbnail || raw?.small_course_logo) ||
     extras.thumbnail ||
     PARMAR_FALLBACK_THUMB;
+  const examLogo = sanitizeHttpUrl(raw?.exam_logo || extras.examLogo);
+  const rawTeacher = String(raw?.teacher_name || extras.teacherName || '').trim();
+  const teacherName = rawTeacher && !rawTeacher.includes('@') ? rawTeacher : extras.teacherName;
 
   const totalVideos = Number(raw?.video_count ?? raw?.total_videos ?? extras.total_videos ?? 0) || 0;
   const totalPdfs = Number(raw?.pdf_count ?? raw?.total_pdfs ?? extras.total_pdfs ?? 0) || 0;
@@ -1374,13 +1439,15 @@ function normalizeParmarCourse(raw: any, extras: Partial<NormalizedCourse> = {})
     total_content: totalVideos + totalPdfs + totalTests,
     api_url: `/api/course/${encodeURIComponent(id)}`,
     thumbnail: thumb,
+    ...(examLogo ? { examLogo } : {}),
+    ...(teacherName ? { teacherName } : {}),
     isPaid,
     price,
     mrp,
     enrolled: Boolean(extras.enrolled || Number(raw?.is_purchased) === 1),
     synced: Boolean(raw?.synced ?? extras.synced),
     unlockedForAll: Boolean(raw?.unlockedForAll ?? extras.unlockedForAll),
-    ...(raw?.course_description ? { description: stripHtml(raw.course_description).slice(0, 400) } : {}),
+    ...(raw?.course_description ? { description: stripHtml(raw.course_description).slice(0, 600) } : {}),
     ...(features.length > 0 ? { features } : {}),
     ...(raw?.validity ? { validity: `${raw.validity} ${raw.validity_type || 'MONTHS'}`.trim() } : {})
   };
@@ -1403,6 +1470,8 @@ function mergeCourseRecords(existing: NormalizedCourse, incoming: NormalizedCour
     total_tests: Math.max(existing.total_tests || 0, incoming.total_tests || 0),
     total_content: Math.max(existing.total_content || 0, incoming.total_content || 0),
     thumbnail: incoming.thumbnail || existing.thumbnail || PARMAR_FALLBACK_THUMB,
+    examLogo: incoming.examLogo || existing.examLogo,
+    teacherName: incoming.teacherName || existing.teacherName,
     isPaid: incoming.isPaid ?? existing.isPaid,
     price: incoming.price ?? existing.price,
     mrp: incoming.mrp ?? existing.mrp,
@@ -1410,7 +1479,8 @@ function mergeCourseRecords(existing: NormalizedCourse, incoming: NormalizedCour
     synced: Boolean(existing.synced || incoming.synced),
     unlockedForAll: Boolean(existing.unlockedForAll || incoming.unlockedForAll),
     features: incoming.features?.length ? incoming.features : existing.features,
-    description: incoming.description || existing.description
+    description: incoming.description || existing.description,
+    validity: incoming.validity || existing.validity
   };
 }
 
@@ -1428,12 +1498,29 @@ function mergeCourseTrees(primary: any[], secondary: any[]): any[] {
   const usedSecondary = new Set<any>();
   const dedupeVideos = (arr: any[]) => {
     const out: any[] = [];
-    const seen = new Set<string>();
+    const indexByAsset = new Map<string, number>();
     for (const v of arr) {
       if (!v || !v.asset) continue;
       const key = String(v.asset).trim();
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const existingIdx = indexByAsset.get(key);
+      if (existingIdx !== undefined) {
+        const prev = out[existingIdx];
+        out[existingIdx] = {
+          ...v,
+          ...prev,
+          thumbnail: prev.thumbnail || v.thumbnail,
+          duration: prev.duration || v.duration,
+          dateAndTime: prev.dateAndTime || v.dateAndTime,
+          pdfLink: prev.pdfLink || v.pdfLink,
+          isDemo: Boolean(prev.isDemo || v.isDemo),
+          isLive: Boolean(prev.isLive || v.isLive),
+          streamUrl: prev.streamUrl || v.streamUrl,
+          streamType: prev.streamType || v.streamType,
+          fallbackUrls: prev.fallbackUrls?.length ? prev.fallbackUrls : v.fallbackUrls
+        };
+        continue;
+      }
+      indexByAsset.set(key, out.length);
       out.push(v);
     }
     return out;
@@ -1468,6 +1555,8 @@ function mergeCourseTrees(primary: any[], secondary: any[]): any[] {
       ...pNode,
       id: pNode.id || sNode.id,
       name: pNode.name || sNode.name,
+      ...(pNode.thumbnail || sNode.thumbnail ? { thumbnail: pNode.thumbnail || sNode.thumbnail } : {}),
+      ...(pNode.dateAndTime || sNode.dateAndTime ? { dateAndTime: pNode.dateAndTime || sNode.dateAndTime } : {}),
       children,
       videos,
       pdfs,
@@ -1498,7 +1587,8 @@ function sanitizeStreamCandidates(candidates: ResolvedStreamCandidate[]): Resolv
 function upsertSyncedBatch(
   course: NormalizedCourse,
   tree: any[],
-  streamMap: Record<string, StoredVideoStream>
+  streamMap: Record<string, StoredVideoStream>,
+  markFullySynced = false
 ): void {
   const existing = syncedDb.batches[course.id];
   const mergedStreams: Record<string, StoredVideoStream> = {
@@ -1521,7 +1611,12 @@ function upsertSyncedBatch(
         updatedAt: Date.now(),
         resolvedFromDetails: Boolean(streamEntry.resolvedFromDetails || prev.resolvedFromDetails),
         cookieHeader: streamEntry.cookieHeader || prev.cookieHeader,
-        freeFlag: streamEntry.freeFlag ?? prev.freeFlag
+        freeFlag: streamEntry.freeFlag ?? prev.freeFlag,
+        ...(streamEntry.thumbnail || prev.thumbnail ? { thumbnail: streamEntry.thumbnail || prev.thumbnail } : {}),
+        ...(streamEntry.duration || prev.duration ? { duration: streamEntry.duration || prev.duration } : {}),
+        ...(streamEntry.dateAndTime || prev.dateAndTime ? { dateAndTime: streamEntry.dateAndTime || prev.dateAndTime } : {}),
+        ...(streamEntry.pdfLink || prev.pdfLink ? { pdfLink: streamEntry.pdfLink || prev.pdfLink } : {}),
+        ...(streamEntry.isDemo || prev.isDemo ? { isDemo: true } : {})
       };
     }
   }
@@ -1531,13 +1626,16 @@ function upsertSyncedBatch(
   const stats = computeTreeStats(mergedTree);
 
   const hasContent = mergedTree.length > 0 || Object.keys(mergedStreams).length > 0;
+  const treeComplete = !isPublicOnlyTree(mergedTree) && !treeHasUnloadedFolders(mergedTree);
+  const isFullySynced = Boolean((markFullySynced || existing?.course.synced) && treeComplete && hasContent);
+
   const mergedCourse: NormalizedCourse = {
     ...(existing ? mergeCourseRecords(existing.course, course) : course),
     total_folders: Math.max(course.total_folders || 0, existing?.course.total_folders || 0, stats.folders),
     total_videos: Math.max(course.total_videos || 0, existing?.course.total_videos || 0, stats.videos),
     total_pdfs: Math.max(course.total_pdfs || 0, existing?.course.total_pdfs || 0, stats.pdfs),
     total_tests: Math.max(course.total_tests || 0, existing?.course.total_tests || 0, stats.tests),
-    synced: Boolean(existing?.course.synced || hasContent),
+    synced: isFullySynced,
     unlockedForAll: Boolean(existing?.course.unlockedForAll || hasContent)
   };
 
@@ -1563,8 +1661,8 @@ function upsertSyncedBatch(
   }
 }
 
-const MAX_CONCURRENT_APPX = 2;
-const APPX_MIN_INTERVAL_MS = 120;
+const MAX_CONCURRENT_APPX = 4;
+const APPX_MIN_INTERVAL_MS = 45;
 let appxInFlight = 0;
 let appxLastStartMs = 0;
 let appxCooldownUntil = 0;
@@ -1649,28 +1747,67 @@ async function fetchAllAppxRecords(
   headers: Record<string, string>,
   timeoutMs = 9000
 ): Promise<any[]> {
+  const getRecordKey = (item: any, idx: number): string => {
+    if (!item || typeof item !== 'object') return `raw_${idx}`;
+    const idPart = item.id ?? item.topicid ?? item.subjectid ?? item.conceptid ?? '';
+    const titlePart = item.Title || item.title || item.name || item.topic_name || item.subject_name || '';
+    const typePart = item.material_type || item.type || '';
+    return idPart !== '' ? `${idPart}:${typePart}:${titlePart}` : `t:${typePart}:${titlePart}:${idx}`;
+  };
+
   const firstRes = await fetchJsonWithTimeout(buildUrl(-1), { headers }, timeoutMs);
-  if (firstRes && Array.isArray(firstRes.data)) {
-    return firstRes.data;
+  const firstItems = Array.isArray(firstRes?.data) ? firstRes.data : [];
+  const PAGE_CAP_HINTS = new Set([10, 20, 25, 30, 50, 100]);
+
+  if (firstItems.length > 0 && !PAGE_CAP_HINTS.has(firstItems.length)) {
+    return firstItems;
   }
 
-  // Fallback paginated walk only when start=-1 failed or returned non-array data
   const collected: any[] = [];
-  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const ingest = (arr: any[]): number => {
+    let added = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      const key = getRecordKey(item, collected.length + i);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      collected.push(item);
+      added++;
+    }
+    return added;
+  };
+
+  if (firstItems.length > 0) {
+    ingest(firstItems);
+    // Probe whether start=-1 was actually capped at a page boundary
+    const nextRes = await fetchJsonWithTimeout(buildUrl(firstItems.length), { headers }, timeoutMs);
+    const nextItems = Array.isArray(nextRes?.data) ? nextRes.data : [];
+    const nextAdded = ingest(nextItems);
+    if (nextItems.length === 0 || nextAdded === 0) {
+      return collected;
+    }
+    const step = nextItems.length;
+    let cursor = firstItems.length + nextItems.length;
+    for (let page = 0; page < 150; page++) {
+      const res = await fetchJsonWithTimeout(buildUrl(cursor), { headers }, timeoutMs);
+      const items = Array.isArray(res?.data) ? res.data : [];
+      if (items.length === 0) break;
+      const added = ingest(items);
+      if (added === 0 || items.length < step) break;
+      cursor += items.length;
+    }
+    return collected;
+  }
+
+  // Fallback paginated walk when start=-1 returned empty or non-array data
   const PAGE_SIZE = 20;
-  for (let page = 0; page < 15; page++) {
+  for (let page = 0; page < 150; page++) {
     const start = page * PAGE_SIZE;
     const res = await fetchJsonWithTimeout(buildUrl(start), { headers }, timeoutMs);
     const items = Array.isArray(res?.data) ? res.data : [];
     if (items.length === 0) break;
-    let added = 0;
-    for (const item of items) {
-      const idKey = item?.id !== undefined ? String(item.id) : '';
-      if (idKey && seenIds.has(idKey)) continue;
-      if (idKey) seenIds.add(idKey);
-      collected.push(item);
-      added++;
-    }
+    const added = ingest(items);
     if (items.length < PAGE_SIZE || added === 0) break;
   }
   return collected;
@@ -1781,6 +1918,135 @@ async function getPublicParmarCourses(): Promise<NormalizedCourse[]> {
   return lastKnownPublicCourses;
 }
 
+async function fetchAllUserEnrolledCourses(
+  token: string,
+  userId: string
+): Promise<NormalizedCourse[]> {
+  if (!token || !userId) return [];
+  const authHeaders = buildAppxAuthHeaders(token, userId);
+
+  const [myCourseV2, myCourseV2All, myCourseWeb, myCourseLegacy, authCourseList, authCourseListV2] = await Promise.all([
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(userId)}`,
+      { headers: authHeaders },
+      10000
+    ),
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(userId)}&start=-1`,
+      { headers: authHeaders },
+      10000
+    ),
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/mycourseweb?userid=${encodeURIComponent(userId)}&start=-1`,
+      { headers: authHeaders },
+      10000
+    ),
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/mycourse?userid=${encodeURIComponent(userId)}`,
+      { headers: authHeaders },
+      10000
+    ),
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/courselist`,
+      { headers: authHeaders },
+      10000
+    ),
+    fetchAllAppxRecords(
+      (start) => `${PARMAR_API_BASE}/get/courselistnewv2?start=${start}`,
+      authHeaders,
+      10000
+    ).catch(() => [])
+  ]);
+
+  const enrolledMap = new Map<string, NormalizedCourse>();
+  const childCourseIds = new Set<string>();
+
+  const extractComboChildren = (courseObj: any) => {
+    const rawRefs = [
+      courseObj?.vod_courses,
+      courseObj?.combo_course_ids,
+      courseObj?.child_courses,
+      courseObj?.included_courses
+    ];
+    for (const ref of rawRefs) {
+      if (typeof ref === 'string' && ref.trim()) {
+        for (const part of ref.split(/[,\s]+/)) {
+          const cid = part.trim();
+          if (cid && isValidCourseId(cid)) childCourseIds.add(cid);
+        }
+      } else if (Array.isArray(ref)) {
+        for (const item of ref) {
+          if (item && typeof item === 'object') {
+            const normChild = normalizeParmarCourse(item, { enrolled: true });
+            if (normChild) {
+              const existing = enrolledMap.get(normChild.id);
+              enrolledMap.set(normChild.id, existing ? mergeCourseRecords(existing, normChild) : normChild);
+            }
+          } else {
+            const cid = String(item ?? '').trim();
+            if (cid && isValidCourseId(cid)) childCourseIds.add(cid);
+          }
+        }
+      }
+    }
+  };
+
+  const ingestList = (payload: any, onlyPurchasedFlag = false) => {
+    const items = Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const courseObj = raw?.course || raw;
+      if (onlyPurchasedFlag) {
+        const purchased =
+          Number(courseObj?.is_purchased) === 1 ||
+          courseObj?.is_purchased === true ||
+          Number(courseObj?.purchased) === 1 ||
+          Number(raw?.is_purchased) === 1;
+        if (!purchased) continue;
+      }
+      const norm = normalizeParmarCourse(courseObj, { enrolled: true });
+      if (!norm) continue;
+      const existing = enrolledMap.get(norm.id);
+      enrolledMap.set(norm.id, existing ? mergeCourseRecords(existing, norm) : norm);
+      extractComboChildren(courseObj);
+    }
+  };
+
+  ingestList(myCourseV2);
+  ingestList(myCourseV2All);
+  ingestList(myCourseWeb);
+  ingestList(myCourseLegacy);
+  ingestList(authCourseList, true);
+  ingestList(authCourseListV2, true);
+
+  // Resolve any combo child course IDs not already in enrolledMap
+  const missingChildren = Array.from(childCourseIds).filter((cid) => !enrolledMap.has(cid));
+  if (missingChildren.length > 0) {
+    await Promise.all(
+      missingChildren.slice(0, 20).map(async (cid) => {
+        const res = await fetchJsonWithTimeout(
+          `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(cid)}`,
+          { headers: authHeaders },
+          8000
+        );
+        const raw = Array.isArray(res?.data) ? res.data[0] : res?.data;
+        const norm = raw
+          ? normalizeParmarCourse(raw, { enrolled: true })
+          : { id: cid, name: `Parmar Course #${cid}`, enrolled: true };
+        if (norm) {
+          enrolledMap.set(norm.id, norm);
+        }
+      })
+    );
+  }
+
+  return Array.from(enrolledMap.values());
+}
+
 async function getAllMergedCourses(token: string | null, userId: string | null): Promise<NormalizedCourse[]> {
   const baseCourses = await getPublicParmarCourses();
   const map = new Map<string, NormalizedCourse>();
@@ -1788,12 +2054,25 @@ async function getAllMergedCourses(token: string | null, userId: string | null):
     map.set(c.id, { ...c });
   }
 
+  let userEnrolledIds: Set<string> | null = null;
+  const userCourses = token && userId
+    ? await fetchAllUserEnrolledCourses(token, userId).catch(() => [])
+    : [];
+  if (token && userId && userCourses.length > 0) {
+    userEnrolledIds = new Set(userCourses.map((c) => c.id));
+  }
+
   // Merge permanently stored batches so ALL portal users see synced batches even after original purchaser logs out
   for (const stored of Object.values(syncedDb.batches)) {
     const existing = map.get(stored.course.id);
+    const hasCompleteTree =
+      Boolean(stored.course.synced) &&
+      !isPublicOnlyTree(stored.tree) &&
+      !treeHasUnloadedFolders(stored.tree);
     const storedCourse: NormalizedCourse = {
       ...stored.course,
-      synced: true,
+      enrolled: userEnrolledIds ? userEnrolledIds.has(stored.course.id) : stored.course.enrolled,
+      synced: hasCompleteTree,
       unlockedForAll: stored.tree.length > 0 || stored.course.unlockedForAll
     };
     map.set(
@@ -1802,47 +2081,38 @@ async function getAllMergedCourses(token: string | null, userId: string | null):
     );
   }
 
-  if (token && userId) {
-    const authHeaders = buildAppxAuthHeaders(token, userId);
-    const [myCourseV2, myCourseWeb] = await Promise.all([
-      fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(userId)}`,
-        { headers: authHeaders },
-        9000
-      ),
-      fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/mycourseweb?userid=${encodeURIComponent(userId)}`,
-        { headers: authHeaders },
-        9000
-      )
-    ]);
-
-    const ingestUserCourses = (payload: any) => {
-      const items = Array.isArray(payload?.data)
-        ? payload.data
-        : Array.isArray(payload)
-          ? payload
-          : [];
-      for (const raw of items) {
-        const courseObj = raw?.course || raw;
-        const norm = normalizeParmarCourse(courseObj, { enrolled: true });
-        if (!norm) continue;
-        const existing = map.get(norm.id);
-        map.set(norm.id, existing ? mergeCourseRecords(existing, norm) : norm);
-      }
-    };
-
-    ingestUserCourses(myCourseV2);
-    ingestUserCourses(myCourseWeb);
+  if (userCourses.length > 0) {
+    for (const norm of userCourses) {
+      const existing = map.get(norm.id);
+      map.set(norm.id, existing ? mergeCourseRecords(existing, { ...norm, enrolled: true }) : { ...norm, enrolled: true });
+    }
   }
 
   const all = Array.from(map.values());
   all.sort((a, b) => {
-    const scoreA = (a.unlockedForAll ? 2 : 0) + (a.enrolled ? 1 : 0);
-    const scoreB = (b.unlockedForAll ? 2 : 0) + (b.enrolled ? 1 : 0);
+    const scoreA = (a.enrolled ? 4 : 0) + (a.synced ? 2 : 0) + (a.unlockedForAll ? 1 : 0);
+    const scoreB = (b.enrolled ? 4 : 0) + (b.synced ? 2 : 0) + (b.unlockedForAll ? 1 : 0);
     return scoreB - scoreA;
   });
   return all;
+}
+
+function formatAppxDuration(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const str = String(raw).trim();
+  if (!str || str === '0') return undefined;
+  if (/^\d+$/.test(str)) {
+    const totalSec = Number(str);
+    if (!Number.isFinite(totalSec) || totalSec <= 0) return undefined;
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+  return str;
 }
 
 function registerAppxItemsToMedia(
@@ -1852,11 +2122,29 @@ function registerAppxItemsToMedia(
   topicId = '',
   streamCollector?: Record<string, StoredVideoStream>
 ): {
-  videos: Array<{ title: string; asset: string; isLive?: boolean }>;
-  pdfs: Array<{ title: string; link?: string }>;
+  videos: Array<{
+    title: string;
+    asset: string;
+    isLive?: boolean;
+    isDemo?: boolean;
+    thumbnail?: string;
+    duration?: string;
+    dateAndTime?: string;
+    pdfLink?: string;
+  }>;
+  pdfs: Array<{ title: string; link?: string; thumbnail?: string; dateAndTime?: string }>;
 } {
-  const videos: Array<{ title: string; asset: string; isLive?: boolean }> = [];
-  const pdfs: Array<{ title: string; link?: string }> = [];
+  const videos: Array<{
+    title: string;
+    asset: string;
+    isLive?: boolean;
+    isDemo?: boolean;
+    thumbnail?: string;
+    duration?: string;
+    dateAndTime?: string;
+    pdfLink?: string;
+  }> = [];
+  const pdfs: Array<{ title: string; link?: string; thumbnail?: string; dateAndTime?: string }> = [];
   const seenVideoAssets = new Set<string>();
   const seenPdfKeys = new Set<string>();
 
@@ -1864,19 +2152,26 @@ function registerAppxItemsToMedia(
     if (!item || typeof item !== 'object') continue;
     const itemId = String(item.id || item.video_id || '').trim();
     const title = String(item.Title || item.title || item.name || 'Lecture').trim();
-    const materialType = String(item.material_type || '').toUpperCase();
+    const materialType = String(item.material_type || item.type || '').toUpperCase();
     const ytFlag = Number(item.ytFlag || item.ytFlagWeb || 0);
     const isLive =
       materialType === 'LIVE_STREAM' ||
+      materialType === 'LIVE' ||
       Number(item.is_live) === 1 ||
       Number(item.live_status) === 1 ||
       (Array.isArray(item.livestream_links) && item.livestream_links.length > 0) ||
       /\blive\b|लाइव/i.test(title);
+    const isDemo = Number(item.free_flag) === 1 || /\bdemo\b/i.test(title);
+    const itemThumb = sanitizeHttpUrl(
+      item.thumbnail || item.image || item.poster || item.video_thumbnail || ''
+    );
+    const itemDuration = formatAppxDuration(item.duration || item.video_duration);
+    const itemDate = String(item.date_and_time || item.event_date || '').trim() || undefined;
 
     const streamCandidates = extractCandidatesFromAppxItem(item);
     const cookieHeader = extractAppxCookieHeader(item);
     const freeFlag = item.free_flag !== undefined ? String(item.free_flag) : undefined;
-    const pdf1 = sanitizeValidMediaUrl(decryptAppxField(item.pdf_link) || item.pdf_link);
+    const pdf1 = sanitizeValidMediaUrl(decryptAppxField(item.pdf_link || item.pdf_link_1) || item.pdf_link || item.pdf_link_1);
     const pdf2 = sanitizeValidMediaUrl(decryptAppxField(item.pdf_link2) || item.pdf_link2);
     const pdfSummary = sanitizeValidMediaUrl(
       decryptAppxField(item.pdf_summary_link || item.lecture_summary_url) ||
@@ -1884,9 +2179,11 @@ function registerAppxItemsToMedia(
         item.lecture_summary_url
     );
     const studyMaterial = sanitizeValidMediaUrl(
-      decryptAppxField(item.study_material_link || item.attach_link) ||
+      decryptAppxField(item.study_material_link || item.attach_link || item.notes_link || item.handout_link) ||
         item.study_material_link ||
-        item.attach_link
+        item.attach_link ||
+        item.notes_link ||
+        item.handout_link
     );
 
     const encVer = item.pdf_encryption_version || item.pdf_enc_version;
@@ -1894,9 +2191,15 @@ function registerAppxItemsToMedia(
     const encVer2 = item.pdf2_encryption_version || encVer;
     const encKey2 = item.pdf2_encryption_key || encKey;
 
-    const hasVideoIdRef =
-      Boolean(itemId) &&
-      (materialType === 'VIDEO' || materialType === 'LIVE_STREAM' || materialType === '');
+    const nonVideoType =
+      materialType === 'PDF' ||
+      materialType === 'TEST' ||
+      materialType === 'IMAGE' ||
+      materialType === 'ZIP' ||
+      materialType === 'FOLDER' ||
+      materialType === 'QUIZ';
+
+    const hasVideoIdRef = Boolean(itemId) && !nonVideoType;
     const hasVideoLink =
       (streamCandidates.length > 0 &&
         (materialType !== 'PDF' ||
@@ -1904,14 +2207,24 @@ function registerAppxItemsToMedia(
       (hasVideoIdRef &&
         (materialType === 'VIDEO' ||
           materialType === 'LIVE_STREAM' ||
+          materialType === 'LIVE' ||
+          materialType === 'RECORDED' ||
+          materialType === 'CLASS' ||
           Boolean(
             item.media_id ||
               item.video_key ||
               item.video_player_token ||
               item.file_link ||
               item.download_link ||
+              item.hls_stream_url ||
+              item.recording_hls ||
+              item.embed_url ||
+              ytFlag === 1 ||
               (Array.isArray(item.download_links) && item.download_links.length > 0) ||
-              (Array.isArray(item.encrypted_links) && item.encrypted_links.length > 0)
+              (Array.isArray(item.encrypted_links) && item.encrypted_links.length > 0) ||
+              (Array.isArray(item.livestream_links) && item.livestream_links.length > 0) ||
+              (Array.isArray(item.webdrm_links) && item.webdrm_links.length > 0) ||
+              (!pdf1 && !pdf2)
           )));
 
     if (hasVideoLink && materialType !== 'PDF' && materialType !== 'TEST') {
@@ -1927,14 +2240,21 @@ function registerAppxItemsToMedia(
           updatedAt: Date.now(),
           resolvedFromDetails: false,
           ...(cookieHeader ? { cookieHeader } : {}),
-          ...(freeFlag !== undefined ? { freeFlag } : {})
+          ...(freeFlag !== undefined ? { freeFlag } : {}),
+          ...(itemThumb ? { thumbnail: itemThumb } : {}),
+          ...(itemDuration ? { duration: itemDuration } : {}),
+          ...(itemDate ? { dateAndTime: itemDate } : {}),
+          ...(pdf1 ? { pdfLink: pdf1 } : {}),
+          ...(isDemo ? { isDemo: true } : {})
         };
 
-        if (itemId && streamCandidates.length > 0) {
-          videoStreamCache.set(assetKey, {
-            ...streamEntry,
-            expiresAt: Date.now() + 30 * 60 * 1000
-          });
+        if (itemId && (streamCandidates.length > 0 || itemThumb || itemDuration || itemDate)) {
+          if (streamCandidates.length > 0) {
+            videoStreamCache.set(assetKey, {
+              ...streamEntry,
+              expiresAt: Date.now() + 30 * 60 * 1000
+            });
+          }
           if (streamCollector) {
             streamCollector[assetKey] = streamEntry;
           }
@@ -1942,7 +2262,16 @@ function registerAppxItemsToMedia(
 
         if (!seenVideoAssets.has(assetKey)) {
           seenVideoAssets.add(assetKey);
-          videos.push({ title, asset: assetKey, ...(isLive ? { isLive: true } : {}) });
+          videos.push({
+            title,
+            asset: assetKey,
+            ...(isLive ? { isLive: true } : {}),
+            ...(isDemo ? { isDemo: true } : {}),
+            ...(itemThumb ? { thumbnail: itemThumb } : {}),
+            ...(itemDuration ? { duration: itemDuration } : {}),
+            ...(itemDate ? { dateAndTime: itemDate } : {}),
+            ...(pdf1 ? { pdfLink: pdf1 } : {})
+          });
         }
       }
     }
@@ -1954,7 +2283,12 @@ function registerAppxItemsToMedia(
       const dedupeKey = `${rawLink}|${pdfTitle.toLowerCase()}`;
       if (seenPdfKeys.has(dedupeKey)) return;
       seenPdfKeys.add(dedupeKey);
-      pdfs.push({ title: pdfTitle, link: rawLink });
+      pdfs.push({
+        title: pdfTitle,
+        link: rawLink,
+        ...(itemThumb ? { thumbnail: itemThumb } : {}),
+        ...(itemDate ? { dateAndTime: itemDate } : {})
+      });
     };
 
     if (materialType === 'PDF') {
@@ -1981,6 +2315,7 @@ function buildPublicTreeFromItems(
   streamCollector?: Record<string, StoredVideoStream>
 ): any[] {
   const tree: any[] = [];
+  const courseThumb = sanitizeHttpUrl(courseRaw?.course_thumbnail || courseRaw?.thumbnail || courseRaw?.image || '');
 
   if (Array.isArray(items) && items.length > 0) {
     const videoItems = items.filter((it) => String(it?.material_type || '').toUpperCase() !== 'PDF');
@@ -1989,9 +2324,11 @@ function buildPublicTreeFromItems(
     if (videoItems.length > 0) {
       const media = registerAppxItemsToMedia(videoItems, courseId, '', '', streamCollector);
       if (media.videos.length > 0 || media.pdfs.length > 0) {
+        const folderThumb = media.videos.find((v: any) => v?.thumbnail)?.thumbnail || courseThumb;
         tree.push({
           id: `parmar_free_videos_${courseId}`,
           name: 'Demo Video Lectures & Class Notes',
+          ...(folderThumb ? { thumbnail: folderThumb } : {}),
           children: [],
           videos: media.videos,
           pdfs: media.pdfs,
@@ -2007,6 +2344,7 @@ function buildPublicTreeFromItems(
         tree.push({
           id: `parmar_free_pdfs_${courseId}`,
           name: 'Batch Schedule & Study PDFs',
+          ...(courseThumb ? { thumbnail: courseThumb } : {}),
           children: [],
           videos: media.videos,
           pdfs: media.pdfs,
@@ -2031,12 +2369,19 @@ function buildPublicTreeFromItems(
       streamCollector[demoAsset] = {
         title: `${courseRaw?.course_name || 'Batch'} Demo Lecture`,
         ytFlag: demoVideoCandidate.stream_type === 'youtube' ? 1 : 0,
+        ...(courseThumb ? { thumbnail: courseThumb } : {}),
+        isDemo: true,
         candidates: [demoVideoCandidate],
         updatedAt: Date.now()
       };
     }
     const demoVideos = demoVideoCandidate
-      ? [{ title: `${courseRaw?.course_name || 'Batch'} Demo Lecture`, asset: demoAsset }]
+      ? [{
+          title: `${courseRaw?.course_name || 'Batch'} Demo Lecture`,
+          asset: demoAsset,
+          isDemo: true,
+          ...(courseThumb ? { thumbnail: courseThumb } : {})
+        }]
       : [];
     const demoPdfs = demoPdfUrl
       ? [{ title: `${courseRaw?.course_name || 'Batch'} Syllabus / Brochure PDF`, link: demoPdfUrl }]
@@ -2044,6 +2389,7 @@ function buildPublicTreeFromItems(
     tree.push({
       id: `parmar_overview_${courseId}`,
       name: 'Course Overview & Demo',
+      ...(courseThumb ? { thumbnail: courseThumb } : {}),
       children: [],
       videos: demoVideos,
       pdfs: demoPdfs,
@@ -2096,7 +2442,7 @@ async function buildFolderContentsTree(
   parentId = '-1',
   depth = 0,
   visited = new Set<string>(),
-  maxDepth = 4
+  maxDepth = 8
 ): Promise<{ children: any[]; videos: any[]; pdfs: any[] }> {
   if (depth > maxDepth || visited.has(parentId)) {
     return { children: [], videos: [], pdfs: [] };
@@ -2107,7 +2453,7 @@ async function buildFolderContentsTree(
     (start) =>
       `${PARMAR_API_BASE}/get/folder_contentsv3?course_id=${encodeURIComponent(courseId)}&parent_id=${encodeURIComponent(parentId)}&start=${start}`,
     headers,
-    8000
+    9000
   );
   if (items.length === 0) {
     return { children: [], videos: [], pdfs: [] };
@@ -2123,9 +2469,13 @@ async function buildFolderContentsTree(
       const fid = String(fItem?.id ?? '').trim();
       const fname = String(fItem?.Title || fItem?.title || fItem?.name || 'Folder').trim();
       if (!fid) continue;
+      const fThumb = sanitizeHttpUrl(fItem?.thumbnail || fItem?.image || fItem?.logo || '');
+      const fDate = String(fItem?.date_and_time || fItem?.event_date || '').trim() || undefined;
       children.push({
         id: `fld_${fid}`,
         name: fname,
+        ...(fThumb ? { thumbnail: fThumb } : {}),
+        ...(fDate ? { dateAndTime: fDate } : {}),
         children: [],
         videos: [],
         pdfs: [],
@@ -2142,6 +2492,8 @@ async function buildFolderContentsTree(
           const fid = String(fItem.id).trim();
           const fname = String(fItem.Title || fItem.title || fItem.name || 'Folder').trim();
           if (!fid) return null;
+          const fThumb = sanitizeHttpUrl(fItem?.thumbnail || fItem?.image || fItem?.logo || '');
+          const fDate = String(fItem?.date_and_time || fItem?.event_date || '').trim() || undefined;
           const sub = await buildFolderContentsTree(
             courseId,
             headers,
@@ -2151,9 +2503,15 @@ async function buildFolderContentsTree(
             visited,
             maxDepth
           );
+          const derivedThumb =
+            fThumb ||
+            sub.videos.find((v: any) => v?.thumbnail)?.thumbnail ||
+            sub.children.find((c: any) => c?.thumbnail)?.thumbnail;
           return {
             id: `fld_${fid}`,
             name: fname,
+            ...(derivedThumb ? { thumbnail: derivedThumb } : {}),
+            ...(fDate ? { dateAndTime: fDate } : {}),
             children: sub.children,
             videos: sub.videos,
             pdfs: sub.pdfs,
@@ -2191,34 +2549,50 @@ async function fetchTopicItemsAll(
   topicId: string,
   headers: Record<string, string>
 ): Promise<any[]> {
-  // conceptid=0 is AppX's wildcard returning ALL lectures & PDFs across all concepts in a chapter
-  const primaryItems = await fetchAllAppxRecords(
-    (start) =>
-      `${PARMAR_API_BASE}/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=0&start=${start}`,
-    headers,
-    9000
-  );
-  if (primaryItems.length > 0) {
-    return primaryItems;
-  }
-
-  // Fallback: enumerate concepts (plus conceptid=-1) if conceptid=0 returned empty
-  const concepts = await fetchAllAppxRecords(
-    (start) =>
-      `${PARMAR_API_BASE}/get/allconceptfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&start=${start}`,
-    headers,
-    7000
-  );
-  const conceptIds = new Set<string>(['-1']);
-  for (const c of concepts) {
-    const cid = String(c?.conceptid ?? c?.id ?? '').trim();
-    if (cid) conceptIds.add(cid);
-  }
+  // Fetch BOTH conceptid=0 wildcard AND all concepts list in parallel so NO concept items are missed
+  const [primaryItems, concepts] = await Promise.all([
+    fetchAllAppxRecords(
+      (start) =>
+        `${PARMAR_API_BASE}/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=0&start=${start}`,
+      headers,
+      10000
+    ).catch(() => []),
+    fetchAllAppxRecords(
+      (start) =>
+        `${PARMAR_API_BASE}/get/allconceptfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&start=${start}`,
+      headers,
+      8000
+    ).catch(() => [])
+  ]);
 
   const allItems: any[] = [];
-  const seenItemIds = new Set<string>();
+  const seenItemKeys = new Set<string>();
+  const ingest = (arr: any[]) => {
+    for (const it of arr || []) {
+      if (!it || typeof it !== 'object') continue;
+      const idPart = it?.id !== undefined ? String(it.id) : '';
+      const typePart = String(it?.material_type || it?.type || '');
+      const titlePart = String(it?.Title || it?.title || it?.name || '');
+      const key = idPart ? `${idPart}:${typePart}` : `${typePart}:${titlePart}`;
+      if (seenItemKeys.has(key)) continue;
+      seenItemKeys.add(key);
+      allItems.push(it);
+    }
+  };
+
+  ingest(primaryItems);
+
+  const conceptIds = new Set<string>();
+  for (const c of concepts) {
+    const cid = String(c?.conceptid ?? c?.id ?? '').trim();
+    if (cid && cid !== '0') conceptIds.add(cid);
+  }
+  if (conceptIds.size > 0 || primaryItems.length === 0) {
+    conceptIds.add('-1');
+  }
+
   const cidList = Array.from(conceptIds);
-  const CONCURRENCY = 3;
+  const CONCURRENCY = 4;
 
   for (let i = 0; i < cidList.length; i += CONCURRENCY) {
     const chunk = cidList.slice(i, i + CONCURRENCY);
@@ -2228,19 +2602,35 @@ async function fetchTopicItemsAll(
           (start) =>
             `${PARMAR_API_BASE}/get/livecourseclassbycoursesubtopconceptapiv3?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=${encodeURIComponent(cid)}&start=${start}`,
           headers,
-          9000
+          10000
         ).catch(() => [])
       )
     );
     for (const arr of results) {
-      for (const it of arr) {
-        const key = it?.id !== undefined ? String(it.id) : '';
-        if (key && seenItemIds.has(key)) continue;
-        if (key) seenItemIds.add(key);
-        allItems.push(it);
-      }
+      ingest(arr);
     }
   }
+
+  // Legacy v2 fallback if v3 returned nothing
+  if (allItems.length === 0) {
+    const [v2Zero, v2Neg] = await Promise.all([
+      fetchAllAppxRecords(
+        (start) =>
+          `${PARMAR_API_BASE}/get/livecourseclassbycoursesubtopconceptapiv2?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=0&start=${start}`,
+        headers,
+        9000
+      ).catch(() => []),
+      fetchAllAppxRecords(
+        (start) =>
+          `${PARMAR_API_BASE}/get/livecourseclassbycoursesubtopconceptapiv2?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&topicid=${encodeURIComponent(topicId)}&conceptid=-1&start=${start}`,
+        headers,
+        9000
+      ).catch(() => [])
+    ]);
+    ingest(v2Zero);
+    ingest(v2Neg);
+  }
+
   return allItems;
 }
 
@@ -2273,7 +2663,7 @@ async function fetchCourseLiveAndPreviousVideos(
       (start) =>
         `${PARMAR_API_BASE}/get/get_previous_live_videos?course_id=${encodeURIComponent(courseId)}&start=${start}`,
       headers,
-      8000
+      9000
     ).catch(() => [])
   ]);
 
@@ -2291,16 +2681,21 @@ async function buildAuthenticatedTree(
   token: string,
   userId: string,
   streamCollector: Record<string, StoredVideoStream>
-): Promise<{ tree: any[]; tests: any[] }> {
+): Promise<{ tree: any[]; tests: any[]; complete: boolean }> {
   const authHeaders = buildAppxAuthHeaders(token, userId);
 
-  const [subjects, testsRes, liveSupplement] = await Promise.all([
+  const [subjects, folderRoot, testsRes, liveSupplement] = await Promise.all([
     fetchAllAppxRecords(
       (start) =>
         `${PARMAR_API_BASE}/get/allsubjectfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&start=${start}`,
       authHeaders,
-      9000
+      10000
     ),
+    buildFolderContentsTree(courseId, authHeaders, streamCollector, '-1', 0, new Set(), 8).catch(() => ({
+      children: [],
+      videos: [],
+      pdfs: []
+    })),
     fetchJsonWithTimeout(
       `${PARMAR_API_BASE}/get/test_seriesbycourseid?courseid=${encodeURIComponent(courseId)}&userid=${encodeURIComponent(userId)}&folder_wise_course=0&start=-1`,
       { headers: authHeaders },
@@ -2314,24 +2709,11 @@ async function buildAuthenticatedTree(
 
   const tests = Array.isArray(testsRes?.data) ? testsRes.data : [];
   let builtTree: any[] = [];
+  let complete = true;
 
-  if (subjects.length === 0) {
-    const folderRoot = await buildFolderContentsTree(courseId, authHeaders, streamCollector, '-1', 0);
-    builtTree = [...folderRoot.children];
-    if (folderRoot.videos.length > 0 || folderRoot.pdfs.length > 0) {
-      builtTree.unshift({
-        id: `parmar_folder_${courseId}`,
-        name: 'Batch Lectures & Notes',
-        children: [],
-        videos: folderRoot.videos,
-        pdfs: folderRoot.pdfs,
-        tests,
-        total_items: folderRoot.videos.length + folderRoot.pdfs.length
-      });
-    }
-  } else {
+  if (subjects.length > 0) {
     const subjectNodes: any[] = [];
-    const SUB_CONCURRENCY = 3;
+    const SUB_CONCURRENCY = 4;
 
     for (let i = 0; i < subjects.length; i += SUB_CONCURRENCY) {
       const subChunk = subjects.slice(i, i + SUB_CONCURRENCY);
@@ -2340,20 +2722,23 @@ async function buildAuthenticatedTree(
           const subjectId = String(sub?.subjectid ?? sub?.id ?? '').trim();
           const subjectName = String(sub?.subject_name || sub?.title || 'Subject').trim();
           if (!subjectId) return null;
+          const subjectThumb = sanitizeHttpUrl(sub?.subject_logo || sub?.thumbnail || sub?.image || sub?.logo || '');
 
           const topics = await fetchAllAppxRecords(
             (start) =>
               `${PARMAR_API_BASE}/get/alltopicfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&start=${start}`,
             authHeaders,
-            9000
+            10000
           );
 
           if (topics.length === 0) {
             const directItems = await fetchTopicItemsAll(courseId, subjectId, '-1', authHeaders);
             const media = registerAppxItemsToMedia(directItems, courseId, subjectId, '-1', streamCollector);
+            const derivedSubThumb = subjectThumb || media.videos.find((v: any) => v?.thumbnail)?.thumbnail;
             return {
               id: `sub_${subjectId}`,
               name: subjectName,
+              ...(derivedSubThumb ? { thumbnail: derivedSubThumb } : {}),
               children: [],
               videos: media.videos,
               pdfs: media.pdfs,
@@ -2363,7 +2748,7 @@ async function buildAuthenticatedTree(
           }
 
           const topicNodes: any[] = [];
-          const TOP_CONCURRENCY = 4;
+          const TOP_CONCURRENCY = 5;
           for (let j = 0; j < topics.length; j += TOP_CONCURRENCY) {
             const topicBatch = topics.slice(j, j + TOP_CONCURRENCY);
             const resolvedTopics = await Promise.all(
@@ -2371,13 +2756,16 @@ async function buildAuthenticatedTree(
                 const topicId = String(top?.topicid ?? top?.id ?? '').trim();
                 const topicName = String(top?.topic_name || top?.title || 'Chapter').trim();
                 if (!topicId) return null;
+                const topicThumb = sanitizeHttpUrl(top?.topic_logo || top?.thumbnail || top?.image || top?.logo || '');
 
                 const classItems = await fetchTopicItemsAll(courseId, subjectId, topicId, authHeaders);
                 const media = registerAppxItemsToMedia(classItems, courseId, subjectId, topicId, streamCollector);
+                const derivedTopThumb = topicThumb || media.videos.find((v: any) => v?.thumbnail)?.thumbnail;
 
                 return {
                   id: `top_${subjectId}_${topicId}`,
                   name: topicName,
+                  ...(derivedTopThumb ? { thumbnail: derivedTopThumb } : {}),
                   children: [],
                   videos: media.videos,
                   pdfs: media.pdfs,
@@ -2391,9 +2779,11 @@ async function buildAuthenticatedTree(
             }
           }
 
+          const derivedSubThumb = subjectThumb || topicNodes.find((t: any) => t?.thumbnail)?.thumbnail;
           return {
             id: `sub_${subjectId}`,
             name: subjectName,
+            ...(derivedSubThumb ? { thumbnail: derivedSubThumb } : {}),
             children: topicNodes,
             videos: [],
             pdfs: [],
@@ -2409,6 +2799,23 @@ async function buildAuthenticatedTree(
     }
 
     builtTree = subjectNodes;
+  }
+
+  // Always merge folder-wise content (handles both folder_wise_course=1 and hybrid courses)
+  const folderNodes: any[] = [...folderRoot.children];
+  if (folderRoot.videos.length > 0 || folderRoot.pdfs.length > 0 || (folderNodes.length === 0 && tests.length > 0)) {
+    folderNodes.unshift({
+      id: `parmar_folder_${courseId}`,
+      name: 'Batch Lectures & Notes',
+      children: [],
+      videos: folderRoot.videos,
+      pdfs: folderRoot.pdfs,
+      tests,
+      total_items: folderRoot.videos.length + folderRoot.pdfs.length + tests.length
+    });
+  }
+  if (folderNodes.length > 0) {
+    builtTree = mergeCourseTrees(builtTree, folderNodes);
   }
 
   // Register any live / previous live sessions and attach any unplaced ones into a Live Sessions folder
@@ -2436,7 +2843,7 @@ async function buildAuthenticatedTree(
     }
   }
 
-  return { tree: builtTree, tests };
+  return { tree: builtTree, tests, complete };
 }
 
 function computeTreeStats(nodes: any[]): { folders: number; videos: number; pdfs: number; tests: number } {
@@ -2468,13 +2875,18 @@ async function buildAuthenticatedShallowTree(
 ): Promise<{ tree: any[]; tests: any[]; hasLazyFolders: boolean }> {
   const authHeaders = buildAppxAuthHeaders(token, userId);
 
-  const [subjects, testsRes, liveSupplement] = await Promise.all([
+  const [subjects, folderRoot, testsRes, liveSupplement] = await Promise.all([
     fetchAllAppxRecords(
       (start) =>
         `${PARMAR_API_BASE}/get/allsubjectfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&start=${start}`,
       authHeaders,
       9000
     ),
+    buildFolderContentsTree(courseId, authHeaders, streamCollector, '-1', 0, new Set(), 0).catch(() => ({
+      children: [],
+      videos: [],
+      pdfs: []
+    })),
     fetchJsonWithTimeout(
       `${PARMAR_API_BASE}/get/test_seriesbycourseid?courseid=${encodeURIComponent(courseId)}&userid=${encodeURIComponent(userId)}&folder_wise_course=0&start=-1`,
       { headers: authHeaders },
@@ -2490,22 +2902,7 @@ async function buildAuthenticatedShallowTree(
   let builtTree: any[] = [];
   let hasLazyFolders = false;
 
-  if (subjects.length === 0) {
-    const folderRoot = await buildFolderContentsTree(courseId, authHeaders, streamCollector, '-1', 0, new Set(), 0);
-    builtTree = [...folderRoot.children];
-    if (folderRoot.children.length > 0) hasLazyFolders = true;
-    if (folderRoot.videos.length > 0 || folderRoot.pdfs.length > 0) {
-      builtTree.unshift({
-        id: `parmar_folder_${courseId}`,
-        name: 'Batch Lectures & Notes',
-        children: [],
-        videos: folderRoot.videos,
-        pdfs: folderRoot.pdfs,
-        tests,
-        total_items: folderRoot.videos.length + folderRoot.pdfs.length
-      });
-    }
-  } else {
+  if (subjects.length > 0) {
     const subjectNodes: any[] = [];
     const SUB_CONCURRENCY = 4;
 
@@ -2516,6 +2913,7 @@ async function buildAuthenticatedShallowTree(
           const subjectId = String(sub?.subjectid ?? sub?.id ?? '').trim();
           const subjectName = String(sub?.subject_name || sub?.title || 'Subject').trim();
           if (!subjectId) return null;
+          const subjectThumb = sanitizeHttpUrl(sub?.subject_logo || sub?.thumbnail || sub?.image || sub?.logo || '');
 
           const topics = await fetchAllAppxRecords(
             (start) =>
@@ -2527,9 +2925,11 @@ async function buildAuthenticatedShallowTree(
           if (topics.length === 0) {
             const directItems = await fetchTopicItemsAll(courseId, subjectId, '-1', authHeaders);
             const media = registerAppxItemsToMedia(directItems, courseId, subjectId, '-1', streamCollector);
+            const derivedSubThumb = subjectThumb || media.videos.find((v: any) => v?.thumbnail)?.thumbnail;
             return {
               id: `sub_${subjectId}`,
               name: subjectName,
+              ...(derivedSubThumb ? { thumbnail: derivedSubThumb } : {}),
               children: [],
               videos: media.videos,
               pdfs: media.pdfs,
@@ -2544,9 +2944,11 @@ async function buildAuthenticatedShallowTree(
               const topicId = String(top?.topicid ?? top?.id ?? '').trim();
               const topicName = String(top?.topic_name || top?.title || 'Chapter').trim();
               if (!topicId) return null;
+              const topicThumb = sanitizeHttpUrl(top?.topic_logo || top?.thumbnail || top?.image || top?.logo || '');
               return {
                 id: `top_${subjectId}_${topicId}`,
                 name: topicName,
+                ...(topicThumb || subjectThumb ? { thumbnail: topicThumb || subjectThumb } : {}),
                 children: [],
                 videos: [],
                 pdfs: [],
@@ -2556,9 +2958,11 @@ async function buildAuthenticatedShallowTree(
             })
             .filter(Boolean);
 
+          const derivedSubThumb = subjectThumb || topicNodes.find((t: any) => t?.thumbnail)?.thumbnail;
           return {
             id: `sub_${subjectId}`,
             name: subjectName,
+            ...(derivedSubThumb ? { thumbnail: derivedSubThumb } : {}),
             children: topicNodes,
             videos: [],
             pdfs: [],
@@ -2574,6 +2978,23 @@ async function buildAuthenticatedShallowTree(
     }
 
     builtTree = subjectNodes;
+  }
+
+  const folderNodes: any[] = [...folderRoot.children];
+  if (folderRoot.children.length > 0) hasLazyFolders = true;
+  if (folderRoot.videos.length > 0 || folderRoot.pdfs.length > 0) {
+    folderNodes.unshift({
+      id: `parmar_folder_${courseId}`,
+      name: 'Batch Lectures & Notes',
+      children: [],
+      videos: folderRoot.videos,
+      pdfs: folderRoot.pdfs,
+      tests,
+      total_items: folderRoot.videos.length + folderRoot.pdfs.length
+    });
+  }
+  if (folderNodes.length > 0) {
+    builtTree = mergeCourseTrees(builtTree, folderNodes);
   }
 
   const existingVideoIds = collectVideoIdsFromTree(builtTree);
@@ -2619,22 +3040,10 @@ function treeHasUnloadedFolders(nodes: any[]): boolean {
   return false;
 }
 
-const activeCourseSyncs = new Map<string, Promise<any>>();
+const activeCourseSyncs = new Map<string, Promise<NormalizedCourse>>();
 
 function scheduleBackgroundCourseSync(courseSeed: NormalizedCourse, token: string, userId: string): void {
-  const key = `${userId}:${courseSeed.id}`;
-  if (activeCourseSyncs.has(key)) return;
-  const p = syncSingleCourseFull(courseSeed, token, userId)
-    .then((res) => {
-      courseDetailCache.delete(`${courseSeed.id}:user_${userId}`);
-      courseDetailCache.delete(`${courseSeed.id}:public`);
-      return res;
-    })
-    .catch(() => null)
-    .finally(() => {
-      activeCourseSyncs.delete(key);
-    });
-  activeCourseSyncs.set(key, p);
+  void syncSingleCourseFull(courseSeed, token, userId).catch(() => null);
 }
 
 async function fetchAndRegisterEnrolledCourses(
@@ -2642,45 +3051,17 @@ async function fetchAndRegisterEnrolledCourses(
   userId: string
 ): Promise<{ enrolledCourses: NormalizedCourse[]; enrolledIds: string[] }> {
   if (!token || !userId) return { enrolledCourses: [], enrolledIds: [] };
-  const authHeaders = buildAppxAuthHeaders(token, userId);
-  const [myCourseV2, myCourseWeb] = await Promise.all([
-    fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(userId)}`,
-      { headers: authHeaders },
-      9000
-    ),
-    fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/mycourseweb?userid=${encodeURIComponent(userId)}`,
-      { headers: authHeaders },
-      9000
-    )
-  ]);
+  const enrolledCourses = await fetchAllUserEnrolledCourses(token, userId);
 
-  const enrolledMap = new Map<string, NormalizedCourse>();
-  const ingest = (payload: any) => {
-    const list = Array.isArray(payload?.data)
-      ? payload.data
-      : Array.isArray(payload)
-        ? payload
-        : [];
-    for (const raw of list) {
-      const courseObj = raw?.course || raw;
-      const norm = normalizeParmarCourse(courseObj, { enrolled: true, unlockedForAll: true });
-      if (!norm) continue;
-      const existing = enrolledMap.get(norm.id);
-      enrolledMap.set(norm.id, existing ? mergeCourseRecords(existing, norm) : norm);
-    }
-  };
-  ingest(myCourseV2);
-  ingest(myCourseWeb);
-
-  const enrolledCourses = Array.from(enrolledMap.values());
   let touched = false;
   for (const c of enrolledCourses) {
     const existing = syncedDb.batches[c.id];
     const mergedCourse = existing
       ? mergeCourseRecords(existing.course, { ...c, enrolled: true, unlockedForAll: true })
       : { ...c, enrolled: true, unlockedForAll: true };
+    if (existing?.tree && (isPublicOnlyTree(existing.tree) || treeHasUnloadedFolders(existing.tree))) {
+      mergedCourse.synced = false;
+    }
     syncedDb.batches[c.id] = {
       course: mergedCourse,
       tree: existing?.tree || [],
@@ -2714,53 +3095,85 @@ async function syncSingleCourseFull(
   userId: string
 ): Promise<NormalizedCourse> {
   const courseId = courseSeed.id;
-  const authHeaders = buildAppxAuthHeaders(token, userId);
-  const streamCollector: Record<string, StoredVideoStream> = {};
-
-  const [courseByIdRes, courseNewByIdRes, freeContentRes, authCurriculum] = await Promise.all([
-    fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(courseId)}`,
-      { headers: authHeaders },
-      9000
-    ),
-    fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/coursenew_by_idv2?id=${encodeURIComponent(courseId)}`,
-      { headers: authHeaders },
-      9000
-    ),
-    fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
-      { headers: buildAppxAuthHeaders(token, userId) },
-      9000
-    ),
-    buildAuthenticatedTree(courseId, token, userId, streamCollector)
-  ]);
-
-  const rawCourseDetail =
-    (Array.isArray(courseByIdRes?.data) ? courseByIdRes.data[0] : courseByIdRes?.data) ||
-    (Array.isArray(courseNewByIdRes?.data) ? courseNewByIdRes.data[0] : courseNewByIdRes?.data) ||
-    null;
-  const freeItems = Array.isArray(freeContentRes?.data) ? freeContentRes.data : [];
-
-  const publicTree = buildPublicTreeFromItems(freeItems, rawCourseDetail, courseId, streamCollector);
-  const fullTree = mergeCourseTrees(authCurriculum.tree, publicTree);
-
-  const normalizedDetail = rawCourseDetail
-    ? normalizeParmarCourse(rawCourseDetail, { enrolled: true, synced: true, unlockedForAll: true })
-    : null;
-  const finalCourse = normalizedDetail
-    ? mergeCourseRecords(courseSeed, normalizedDetail)
-    : { ...courseSeed, enrolled: true, synced: true, unlockedForAll: true };
-
-  upsertSyncedBatch(finalCourse, fullTree, streamCollector);
-  if (syncedDb.batches[courseId]) {
-    await saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+  const inflightKey = `${userId}:${courseId}`;
+  const existingTask = activeCourseSyncs.get(inflightKey);
+  if (existingTask) {
+    return existingTask;
   }
-  courseDetailCache.delete(`${courseId}:user_${userId}`);
-  courseDetailCache.delete(`${courseId}:public`);
-  return syncedDb.batches[courseId]?.course || finalCourse;
+
+  const task = (async () => {
+    const authHeaders = buildAppxAuthHeaders(token, userId);
+    const streamCollector: Record<string, StoredVideoStream> = {};
+
+    const [courseByIdRes, courseNewByIdRes, freeContentRes, authCurriculum] = await Promise.all([
+      fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(courseId)}`,
+        { headers: authHeaders },
+        9000
+      ),
+      fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/coursenew_by_idv2?id=${encodeURIComponent(courseId)}`,
+        { headers: authHeaders },
+        9000
+      ),
+      fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
+        { headers: authHeaders },
+        9000
+      ),
+      buildAuthenticatedTree(courseId, token, userId, streamCollector)
+    ]);
+
+    const rawCourseDetail =
+      (Array.isArray(courseByIdRes?.data) ? courseByIdRes.data[0] : courseByIdRes?.data) ||
+      (Array.isArray(courseNewByIdRes?.data) ? courseNewByIdRes.data[0] : courseNewByIdRes?.data) ||
+      null;
+    const freeItems = Array.isArray(freeContentRes?.data) ? freeContentRes.data : [];
+
+    const publicTree = buildPublicTreeFromItems(freeItems, rawCourseDetail, courseId, streamCollector);
+    const fullTree = mergeCourseTrees(authCurriculum.tree, publicTree);
+
+    const isAuthComplete =
+      authCurriculum.complete &&
+      authCurriculum.tree.length > 0 &&
+      !isPublicOnlyTree(fullTree) &&
+      !treeHasUnloadedFolders(fullTree);
+
+    const normalizedDetail = rawCourseDetail
+      ? normalizeParmarCourse(rawCourseDetail, { enrolled: true, synced: isAuthComplete, unlockedForAll: true })
+      : null;
+    const finalCourse = normalizedDetail
+      ? mergeCourseRecords(courseSeed, normalizedDetail)
+      : { ...courseSeed, enrolled: true, synced: isAuthComplete, unlockedForAll: true };
+
+    upsertSyncedBatch(finalCourse, fullTree, streamCollector, isAuthComplete);
+    if (syncedDb.batches[courseId]) {
+      await saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+    }
+    courseDetailCache.delete(`${courseId}:user_${userId}`);
+    courseDetailCache.delete(`${courseId}:public`);
+    return syncedDb.batches[courseId]?.course || finalCourse;
+  })().finally(() => {
+    activeCourseSyncs.delete(inflightKey);
+  });
+
+  activeCourseSyncs.set(inflightKey, task);
+  return task;
 }
 
+export interface UserSyncProgress {
+  syncing: boolean;
+  totalBatches: number;
+  completedBatches: number;
+  currentBatchName: string;
+  syncedBatchIds: string[];
+  totalVideos: number;
+  totalPdfs: number;
+  updatedAt: number;
+  finishedAt?: number;
+}
+
+const syncProgressMap = new Map<string, UserSyncProgress>();
 const activeUserSyncs = new Map<
   string,
   Promise<{ syncedCount: number; syncedBatchIds: string[]; totalStoredBatches: number }>
@@ -2785,39 +3198,16 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
   }
 
   const syncTask = (async () => {
-    const authHeaders = buildAppxAuthHeaders(token, userId);
-    const [myCourseV2, myCourseWeb, catalog] = await Promise.all([
-      fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(userId)}`,
-        { headers: authHeaders },
-        9000
-      ),
-      fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/mycourseweb?userid=${encodeURIComponent(userId)}`,
-        { headers: authHeaders },
-        9000
-      ),
-      getPublicParmarCourses()
+    const [userEnrolled, catalog] = await Promise.all([
+      fetchAllUserEnrolledCourses(token, userId).catch(() => []),
+      getPublicParmarCourses().catch(() => [])
     ]);
 
     const enrolledMap = new Map<string, NormalizedCourse>();
-    const ingestEnrolled = (payload: any) => {
-      const list = Array.isArray(payload?.data)
-        ? payload.data
-        : Array.isArray(payload)
-          ? payload
-          : [];
-      for (const raw of list) {
-        const courseObj = raw?.course || raw;
-        const norm = normalizeParmarCourse(courseObj, { enrolled: true });
-        if (!norm) continue;
-        const existing = enrolledMap.get(norm.id);
-        enrolledMap.set(norm.id, existing ? mergeCourseRecords(existing, norm) : norm);
-      }
-    };
-
-    ingestEnrolled(myCourseV2);
-    ingestEnrolled(myCourseWeb);
+    for (const c of userEnrolled) {
+      const existing = enrolledMap.get(c.id);
+      enrolledMap.set(c.id, existing ? mergeCourseRecords(existing, c) : c);
+    }
     for (const c of catalog) {
       if (c.enrolled) {
         const existing = enrolledMap.get(c.id);
@@ -2827,12 +3217,48 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
 
     const targets = Array.from(enrolledMap.values());
     const syncedIds: string[] = [];
+    let totalVideos = 0;
+    let totalPdfs = 0;
 
-    for (const c of targets) {
-      const r = await syncSingleCourseFull(c, token, userId).catch(() => null);
-      if (r?.id) syncedIds.push(r.id);
-      await new Promise((resolve) => setTimeout(resolve, 350));
+    const progress: UserSyncProgress = {
+      syncing: true,
+      totalBatches: targets.length,
+      completedBatches: 0,
+      currentBatchName: targets[0]?.name || '',
+      syncedBatchIds: [],
+      totalVideos: 0,
+      totalPdfs: 0,
+      updatedAt: Date.now()
+    };
+    syncProgressMap.set(userId, progress);
+
+    const COURSE_CONCURRENCY = 2;
+    for (let i = 0; i < targets.length; i += COURSE_CONCURRENCY) {
+      const chunk = targets.slice(i, i + COURSE_CONCURRENCY);
+      progress.currentBatchName = chunk.map((c) => c.name).join(', ');
+      progress.updatedAt = Date.now();
+
+      await Promise.all(
+        chunk.map(async (c) => {
+          const r = await syncSingleCourseFull(c, token, userId).catch(() => null);
+          if (r?.id) {
+            syncedIds.push(r.id);
+            totalVideos += r.total_videos || 0;
+            totalPdfs += r.total_pdfs || 0;
+          }
+          progress.completedBatches++;
+          progress.syncedBatchIds = [...syncedIds];
+          progress.totalVideos = totalVideos;
+          progress.totalPdfs = totalPdfs;
+          progress.updatedAt = Date.now();
+        })
+      );
     }
+
+    progress.syncing = false;
+    progress.currentBatchName = '';
+    progress.finishedAt = Date.now();
+    progress.updatedAt = Date.now();
 
     return {
       syncedCount: syncedIds.length,
@@ -2840,11 +3266,66 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
       totalStoredBatches: Object.keys(syncedDb.batches).length
     };
   })().finally(() => {
+    const p = syncProgressMap.get(userId);
+    if (p && p.syncing) {
+      p.syncing = false;
+      p.finishedAt = Date.now();
+      p.updatedAt = Date.now();
+    }
     activeUserSyncs.delete(userId);
   });
 
   activeUserSyncs.set(userId, syncTask);
   return syncTask;
+}
+
+function treeHasAnyVideoThumbnail(nodes: any[]): boolean {
+  for (const node of nodes || []) {
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node.videos) && node.videos.some((v: any) => Boolean(v?.thumbnail))) {
+      return true;
+    }
+    if (Array.isArray(node.children) && node.children.length > 0 && treeHasAnyVideoThumbnail(node.children)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildBatchLiveClassesPayload(
+  liveItems: any[],
+  prevLiveItems: any[],
+  courseId: string,
+  courseName: string,
+  fallbackThumb?: string
+) {
+  return [
+    ...(liveItems || []).map((it: any) => ({ ...it, _liveKind: 'live' as const })),
+    ...(prevLiveItems || []).slice(0, 20).map((it: any) => ({ ...it, _liveKind: 'recorded' as const }))
+  ]
+    .map((it: any) => {
+      const vid = String(it?.id || '').trim();
+      if (!vid) return null;
+      const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
+      const assetKey = `parmar:${courseId}:${vid}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
+      const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
+      registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
+      return {
+        id: assetKey,
+        title: String(it?.Title || it?.title || 'Live Session').trim(),
+        courseId,
+        courseName,
+        thumbnail: sanitizeHttpUrl(it?.thumbnail || it?.image) || fallbackThumb || PARMAR_FALLBACK_THUMB,
+        asset: assetKey,
+        ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
+        dateAndTime: String(it?.date_and_time || '').trim() || undefined,
+        duration: formatAppxDuration(it?.duration),
+        status: it._liveKind,
+        liveStatus: it._liveKind,
+        isLive: it._liveKind === 'live'
+      };
+    })
+    .filter(Boolean);
 }
 
 async function handleCourseDetail(
@@ -2867,23 +3348,34 @@ async function handleCourseDetail(
   if (!storedBatch) {
     const cloudBatch = await loadSingleCloudBatch(courseId).catch(() => null);
     if (cloudBatch) {
+      const reconciledCloudTree = reconcileTreeWithStoredStreams(
+        cloudBatch.tree,
+        cloudBatch.videoStreams,
+        courseId
+      );
+      const isCloudComplete =
+        Boolean(cloudBatch.course?.synced) &&
+        !isPublicOnlyTree(reconciledCloudTree) &&
+        !treeHasUnloadedFolders(reconciledCloudTree);
       syncedDb.batches[courseId] = {
         ...cloudBatch,
-        tree: reconcileTreeWithStoredStreams(cloudBatch.tree, cloudBatch.videoStreams, courseId)
+        course: { ...cloudBatch.course, synced: isCloudComplete },
+        tree: reconciledCloudTree
       };
       storedBatch = syncedDb.batches[courseId];
       saveSyncedDb();
     }
   }
 
-  if (
-    !forceRefresh &&
-    storedBatch &&
+  const storedIsComplete =
+    Boolean(storedBatch) &&
     Array.isArray(storedBatch.tree) &&
     storedBatch.tree.length > 0 &&
-    storedBatch.course?.synced &&
-    !treeHasUnloadedFolders(storedBatch.tree)
-  ) {
+    Boolean(storedBatch.course?.synced) &&
+    !isPublicOnlyTree(storedBatch.tree) &&
+    !treeHasUnloadedFolders(storedBatch.tree);
+
+  if (!forceRefresh && storedBatch && storedIsComplete) {
     if (storedBatch.videoStreams) {
       for (const [assetKey, sEntry] of Object.entries(storedBatch.videoStreams)) {
         if (!videoStreamCache.has(assetKey)) {
@@ -2894,8 +3386,24 @@ async function handleCourseDetail(
         }
       }
     }
-    const storedTree = reconcileTreeWithStoredStreams(storedBatch.tree, storedBatch.videoStreams, courseId);
-    const hydratedTree = attachStreamHintsToTree(storedTree, courseId);
+
+    const reqHeaders = buildAppxAuthHeaders(token, userId);
+    const liveSup = await fetchCourseLiveAndPreviousVideos(courseId, reqHeaders).catch(() => ({
+      liveItems: [],
+      prevLiveItems: []
+    }));
+    const liveCollector: Record<string, StoredVideoStream> = {};
+    const supRaw = [...(liveSup.liveItems || []), ...(liveSup.prevLiveItems || [])];
+    if (supRaw.length > 0) {
+      registerAppxItemsToMedia(supRaw, courseId, '', '', liveCollector);
+    }
+
+    const storedTree = reconcileTreeWithStoredStreams(
+      storedBatch.tree,
+      { ...(storedBatch.videoStreams || {}), ...liveCollector },
+      courseId
+    );
+    const hydratedTree = attachStreamHintsToTree(storedTree, courseId, liveCollector);
     const stats = computeTreeStats(storedTree);
     const courseObj: NormalizedCourse = {
       ...storedBatch.course,
@@ -2907,20 +3415,30 @@ async function handleCourseDetail(
       synced: true,
       unlockedForAll: true
     };
+    const batchLiveClasses = buildBatchLiveClassesPayload(
+      liveSup.liveItems,
+      liveSup.prevLiveItems,
+      courseId,
+      courseObj.name,
+      courseObj.thumbnail
+    );
+
     const payload = {
       status: 'success',
       code: 200,
       action: 'load_course_folder_content',
       course_id: courseId,
       course: courseObj,
-      tree: hydratedTree
+      tree: hydratedTree,
+      ...(batchLiveClasses.length > 0 ? { liveClasses: batchLiveClasses } : {})
     };
     courseDetailCache.set(cacheKey, {
       data: payload,
       expiresAt: Date.now() + 3 * 60 * 1000
     });
-    // Quietly keep cached batch fresh if signed in and last sync was over 6 hours ago
-    if (token && userId && Date.now() - (storedBatch.syncedAt || 0) > 6 * 60 * 60 * 1000) {
+    // Quietly keep cached batch fresh if signed in and last sync was over 6 hours ago OR lacks lecture thumbnails
+    const missingThumbnails = stats.videos > 0 && !treeHasAnyVideoThumbnail(storedTree);
+    if (token && userId && (missingThumbnails || Date.now() - (storedBatch.syncedAt || 0) > 6 * 60 * 60 * 1000)) {
       scheduleBackgroundCourseSync(courseObj, token, userId);
     }
     return { statusCode: 200, data: payload };
@@ -2929,7 +3447,7 @@ async function handleCourseDetail(
   const streamCollector: Record<string, StoredVideoStream> = {};
   const requestHeaders = buildAppxAuthHeaders(token, userId);
 
-  const [courseByIdRes, courseNewByIdRes, freeContentRes, publicFolderRoot, allCatalogCourses] = await Promise.all([
+  const [courseByIdRes, courseNewByIdRes, freeContentRes, publicFolderRoot, publicLiveSupplement, allCatalogCourses] = await Promise.all([
     fetchJsonWithTimeout(
       `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(courseId)}`,
       { headers: requestHeaders },
@@ -2950,6 +3468,10 @@ async function handleCourseDetail(
       videos: [],
       pdfs: []
     })),
+    fetchCourseLiveAndPreviousVideos(courseId, requestHeaders).catch(() => ({
+      liveItems: [],
+      prevLiveItems: []
+    })),
     getAllMergedCourses(token, userId)
   ]);
 
@@ -2960,13 +3482,28 @@ async function handleCourseDetail(
   const catalogMatch = allCatalogCourses.find((c) => c.id === courseId) || null;
   const freeItems = Array.isArray(freeContentRes?.data) ? freeContentRes.data : [];
 
+  // Register any live / previous live items into streamCollector so real thumbnails & dates attach to tree videos
+  const supCombinedRaw = [...(publicLiveSupplement.liveItems || []), ...(publicLiveSupplement.prevLiveItems || [])];
+  if (supCombinedRaw.length > 0) {
+    registerAppxItemsToMedia(supCombinedRaw, courseId, '', '', streamCollector);
+  }
+
   let liveTree: any[] = [];
   let extraTests: any[] = [];
+  let liveIsComplete = false;
 
   if (token && userId) {
-    const authCurriculum = await buildAuthenticatedShallowTree(courseId, token, userId, streamCollector);
-    liveTree = authCurriculum.tree;
-    extraTests = authCurriculum.tests;
+    if (forceRefresh) {
+      const fullAuth = await buildAuthenticatedTree(courseId, token, userId, streamCollector);
+      liveTree = fullAuth.tree;
+      extraTests = fullAuth.tests;
+      liveIsComplete = fullAuth.complete && liveTree.length > 0 && !treeHasUnloadedFolders(liveTree);
+    } else {
+      const authCurriculum = await buildAuthenticatedShallowTree(courseId, token, userId, streamCollector);
+      liveTree = authCurriculum.tree;
+      extraTests = authCurriculum.tests;
+      liveIsComplete = !authCurriculum.hasLazyFolders && liveTree.length > 0;
+    }
   }
 
   const publicFolderTree: any[] = [...publicFolderRoot.children];
@@ -3029,8 +3566,12 @@ async function handleCourseDetail(
     return { statusCode: 404, data: { error: 'Parmar Academy course not found' } };
   }
 
-  const isShallowPending = treeHasUnloadedFolders(mergedTree);
+  const isShallowPending = treeHasUnloadedFolders(mergedTree) || isPublicOnlyTree(mergedTree);
   const stats = computeTreeStats(mergedTree);
+  const isNowSynced = Boolean(
+    !isShallowPending &&
+      (liveIsComplete || (storedBatch?.course?.synced && !isPublicOnlyTree(storedTree)))
+  );
   const courseObj: NormalizedCourse = {
     ...(normalizedCourse || { id: courseId, name: 'Parmar Academy Batch' }),
     id: courseId,
@@ -3038,21 +3579,29 @@ async function handleCourseDetail(
     total_videos: Math.max(normalizedCourse?.total_videos || 0, stats.videos),
     total_pdfs: Math.max(normalizedCourse?.total_pdfs || 0, stats.pdfs),
     total_tests: Math.max(normalizedCourse?.total_tests || 0, stats.tests + extraTests.length),
-    synced: Boolean(normalizedCourse?.synced || (!isShallowPending && (storedBatch?.course?.synced || (token && liveTree.length > 0)))),
+    synced: isNowSynced,
     unlockedForAll: Boolean(normalizedCourse?.unlockedForAll || storedBatch?.tree.length || (token && liveTree.length > 0))
   };
 
-  // Persist newly extracted authenticated or public content permanently into syncedDb
+  // Persist newly extracted authenticated or public content into syncedDb (only mark synced=true when truly complete)
   if ((token && userId && liveTree.length > 0) || Object.keys(streamCollector).length > 0) {
-    upsertSyncedBatch(courseObj, mergedTree, streamCollector);
+    upsertSyncedBatch(courseObj, mergedTree, streamCollector, isNowSynced);
   }
 
   // Gently populate unloaded nested folders in background without blocking batch open
-  if (token && userId && isShallowPending) {
+  if (token && userId && (isShallowPending || (stats.videos > 0 && !treeHasAnyVideoThumbnail(mergedTree)))) {
     scheduleBackgroundCourseSync(courseObj, token, userId);
   }
 
   const hydratedTree = attachStreamHintsToTree(mergedTree, courseId, streamCollector);
+
+  const batchLiveClasses = buildBatchLiveClassesPayload(
+    publicLiveSupplement.liveItems,
+    publicLiveSupplement.prevLiveItems,
+    courseId,
+    courseObj.name,
+    courseObj.thumbnail
+  );
 
   const payload = {
     status: 'success',
@@ -3060,12 +3609,14 @@ async function handleCourseDetail(
     action: 'load_course_folder_content',
     course_id: courseId,
     course: courseObj,
-    tree: hydratedTree
+    tree: hydratedTree,
+    ...(batchLiveClasses.length > 0 ? { liveClasses: batchLiveClasses } : {})
   };
 
+  // Avoid caching incomplete shallow trees for long when background sync is actively running
   courseDetailCache.set(cacheKey, {
     data: payload,
-    expiresAt: Date.now() + 3 * 60 * 1000
+    expiresAt: Date.now() + (isNowSynced ? 3 * 60 * 1000 : 12 * 1000)
   });
 
   return { statusCode: 200, data: payload };
@@ -3088,16 +3639,22 @@ function attachStreamHintsToTree(
 
     if (!entry) return v;
     const cleanCandidates = sanitizeStreamCandidates(entry.candidates || []);
-    if (cleanCandidates.length === 0) return v;
-
-    const playback = buildClientPlaybackUrls(cleanCandidates, entry.cookieHeader);
-    if (!playback.primaryUrl) return v;
+    const playback = cleanCandidates.length > 0 ? buildClientPlaybackUrls(cleanCandidates, entry.cookieHeader) : null;
 
     return {
       ...v,
-      streamType: playback.primaryType,
-      streamUrl: playback.primaryUrl,
-      fallbackUrls: playback.fallbackUrls
+      ...(!v.thumbnail && entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
+      ...(!v.duration && entry.duration ? { duration: entry.duration } : {}),
+      ...(!v.dateAndTime && entry.dateAndTime ? { dateAndTime: entry.dateAndTime } : {}),
+      ...(!v.pdfLink && entry.pdfLink ? { pdfLink: entry.pdfLink } : {}),
+      ...(!v.isDemo && entry.isDemo ? { isDemo: true } : {}),
+      ...(playback?.primaryUrl
+        ? {
+            streamType: playback.primaryType,
+            streamUrl: playback.primaryUrl,
+            fallbackUrls: playback.fallbackUrls
+          }
+        : {})
     };
   };
 
@@ -4155,14 +4712,15 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     const json: any = await upstream.json().catch(() => ({}));
     const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
     const { upstreamToken, refreshToken, tokenExpiresAt } = extractUpstreamTokensFromPayload(json);
-    const resolvedUserId = String(
-      data?.userid ??
-        data?.user_id ??
-        data?.userId ??
-        data?.id ??
-        extractUserIdFromJwt(upstreamToken) ??
-        deriveUserIdFromAccount(mobile)
-    ).trim();
+    const rawUserIdCandidate = [
+      data?.userid,
+      data?.user_id,
+      data?.userId,
+      data?.id,
+      extractUserIdFromJwt(upstreamToken),
+      deriveUserIdFromAccount(mobile)
+    ].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    const resolvedUserId = String(rawUserIdCandidate || deriveUserIdFromAccount(mobile)).trim();
 
     if (upstream.ok && (Number(json?.status) === 200 || json?.success === true) && upstreamToken) {
       const existingCloudAcc = await getCloudAccountByUserId(resolvedUserId).catch(() => null);
@@ -4275,14 +4833,15 @@ app.post('/api/auth/login', async (req, res) => {
     const json: any = await upstream.json().catch(() => ({}));
     const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
     const { upstreamToken, refreshToken, tokenExpiresAt } = extractUpstreamTokensFromPayload(json);
-    const resolvedUserId = String(
-      data?.userid ??
-        data?.user_id ??
-        data?.userId ??
-        data?.id ??
-        extractUserIdFromJwt(upstreamToken) ??
-        deriveUserIdFromAccount(identifier)
-    ).trim();
+    const rawUserIdCandidate = [
+      data?.userid,
+      data?.user_id,
+      data?.userId,
+      data?.id,
+      extractUserIdFromJwt(upstreamToken),
+      deriveUserIdFromAccount(identifier)
+    ].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    const resolvedUserId = String(rawUserIdCandidate || deriveUserIdFromAccount(identifier)).trim();
 
     if (upstream.ok && (Number(json?.status) === 200 || json?.success === true) && upstreamToken) {
       const existingCloudAcc = await getCloudAccountByUserId(resolvedUserId).catch(() => null);
@@ -4535,9 +5094,10 @@ app.post('/api/auth/pin-login', async (req, res) => {
     // Only crawl upstream batches that are NOT already deeply cached in Firestore/cloud
     const hasMissingSync = mergedEnrolledIds.some((cid) => {
       const b = syncedDb.batches[cid];
-      return !b || !b.course?.synced || treeHasUnloadedFolders(b.tree || []);
+      return !b || !b.course?.synced || isPublicOnlyTree(b.tree || []) || treeHasUnloadedFolders(b.tree || []);
     });
-    if (activeToken && (hasMissingSync || mergedEnrolledIds.length === 0)) {
+    const syncStarted = Boolean(activeToken && (hasMissingSync || mergedEnrolledIds.length === 0));
+    if (syncStarted && activeToken) {
       syncUserBatchesToStore(activeToken, effectiveUserId).catch(() => {});
     }
 
@@ -4549,6 +5109,7 @@ app.post('/api/auth/pin-login', async (req, res) => {
       user: session.user,
       pinConfigured: true,
       hydratedFromCloud: true,
+      syncStarted,
       enrolledCount: mergedEnrolledIds.length,
       enrolledBatchIds: mergedEnrolledIds,
       courses
@@ -4679,18 +5240,41 @@ app.post('/api/sync-batches', async (req, res) => {
 
   try {
     await hydrateSyncedDbFromCloud().catch(() => {});
-    const summary =
-      token && userId
-        ? await syncUserBatchesToStore(token, userId)
-        : {
-            syncedCount: Object.keys(syncedDb.batches).length,
-            syncedBatchIds: Object.keys(syncedDb.batches),
-            totalStoredBatches: Object.keys(syncedDb.batches).length
-          };
+    if (token && userId) {
+      const syncPromise = syncUserBatchesToStore(token, userId);
+      const result = await Promise.race([
+        syncPromise.then((summary) => ({ done: true as const, summary })),
+        new Promise<{ done: false }>((resolve) => setTimeout(() => resolve({ done: false }), 15000))
+      ]);
+      const courses = await getAllMergedCourses(token, userId);
+      const progress = syncProgressMap.get(userId) || null;
+      if (result.done) {
+        return res.json({
+          success: true,
+          inProgress: false,
+          progress,
+          ...result.summary,
+          courses
+        });
+      }
+      return res.json({
+        success: true,
+        inProgress: true,
+        progress,
+        syncedCount: progress?.syncedBatchIds.length || 0,
+        syncedBatchIds: progress?.syncedBatchIds || [],
+        totalStoredBatches: Object.keys(syncedDb.batches).length,
+        courses
+      });
+    }
+
     const courses = await getAllMergedCourses(token, userId);
     return res.json({
       success: true,
-      ...summary,
+      inProgress: false,
+      syncedCount: Object.keys(syncedDb.batches).length,
+      syncedBatchIds: Object.keys(syncedDb.batches),
+      totalStoredBatches: Object.keys(syncedDb.batches).length,
       courses
     });
   } catch (err: any) {
@@ -4699,6 +5283,24 @@ app.post('/api/sync-batches', async (req, res) => {
       error: err?.message || 'Failed to sync batches.'
     });
   }
+});
+
+// 5b. Live sync status polling endpoint (allows long multi-batch syncs without HTTP timeouts)
+app.get('/api/sync-status', async (req, res) => {
+  const { token, userId } = await resolveAuthContext(req);
+  if (!userId) {
+    return res.json({ success: true, inProgress: false, progress: null });
+  }
+  const progress = syncProgressMap.get(userId) || null;
+  const inProgress = Boolean(progress?.syncing || activeUserSyncs.has(userId));
+  const includeCourses = req.query.includeCourses === '1' || !inProgress;
+  const courses = includeCourses ? await getAllMergedCourses(token, userId).catch(() => []) : undefined;
+  return res.json({
+    success: true,
+    inProgress,
+    progress,
+    ...(courses ? { courses } : {})
+  });
 });
 
 // 6. Get all Parmar Academy batches (merged public catalog + permanently stored batches + user enrolled sync)

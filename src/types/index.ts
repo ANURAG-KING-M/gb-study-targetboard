@@ -11,6 +11,8 @@ export interface Course {
   total_content?: number;
   api_url?: string;
   thumbnail?: string;
+  examLogo?: string;
+  teacherName?: string;
   isPaid?: boolean;
   price?: number;
   mrp?: number;
@@ -26,6 +28,11 @@ export interface LectureVideo {
   title: string;
   asset: string;
   isLive?: boolean;
+  isDemo?: boolean;
+  thumbnail?: string;
+  duration?: string;
+  dateAndTime?: string;
+  pdfLink?: string;
   streamUrl?: string;
   streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
   fallbackUrls?: string[];
@@ -49,11 +56,15 @@ export interface LecturePdf {
   title: string;
   link?: string;
   url?: string;
+  thumbnail?: string;
+  dateAndTime?: string;
 }
 
 export interface TreeNode {
   id: string;
   name: string;
+  thumbnail?: string;
+  dateAndTime?: string;
   children?: TreeNode[];
   videos?: LectureVideo[];
   pdfs?: LecturePdf[];
