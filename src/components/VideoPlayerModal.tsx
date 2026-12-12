@@ -46,10 +46,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   hasPrev
 }) => {
   const [isTheater, setIsTheater] = useState(false);
-  const [playerError, setPlayerError] = useState(false);
+  const [playerError, setPlayerError] = useState<string>('');
 
   useEffect(() => {
-    setPlayerError(false);
+    setPlayerError('');
   }, [assetId, embedUrl, videoUrl, error, loading]);
 
   if (!isOpen || !assetId) return null;
@@ -59,8 +59,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     /^https?:\/\//i.test(rawSrc) || (rawSrc.startsWith('/api/') && !rawSrc.startsWith('//'))
       ? rawSrc
       : '';
+  const externalSafeUrl = [rawSrc, ...(fallbackUrls || [])].find((u) => /^https?:\/\//i.test(String(u || '').trim()));
   const displayError =
-    error || (playerError ? 'Unable to load the video stream inside the player. Please retry or sign in with Parmar Academy.' : '');
+    error ||
+    (playerError
+      ? `${playerError} Try retrying or signing in with an enrolled Parmar Academy account.`
+      : '');
 
   return (
     <div
@@ -148,7 +152,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 )}
                 <button
                   onClick={() => {
-                    setPlayerError(false);
+                    setPlayerError('');
                     onRetry?.();
                   }}
                   className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
@@ -156,6 +160,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry Stream</span>
                 </button>
+                {externalSafeUrl && (
+                  <a
+                    href={externalSafeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold transition"
+                  >
+                    Open Direct Link
+                  </a>
+                )}
               </div>
             </div>
           ) : (
@@ -164,7 +178,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               fallbackUrls={fallbackUrls}
               streamType={streamType}
               title={videoTitle}
-              onPlaybackError={() => setPlayerError(true)}
+              onPlaybackError={(reason) =>
+                setPlayerError(reason || 'Unable to load the video stream inside the player.')
+              }
             />
           )}
         </div>

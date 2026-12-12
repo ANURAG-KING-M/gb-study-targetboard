@@ -1,17 +1,19 @@
 import React from 'react';
-import { Search, Heart, Send, MessageCircle, ArrowLeft, User } from 'lucide-react';
+import { Search, Heart, Send, MessageCircle, ArrowLeft, User, Radio, Newspaper } from 'lucide-react';
 import { AuthUser } from '../utils/authSession';
 
 interface NavbarProps {
   onSearchClick: () => void;
   onHomeClick: () => void;
   onSavedClick: () => void;
+  onLiveClick?: () => void;
+  onUpdatesClick?: () => void;
   onTelegramClick: () => void;
   onWhatsAppClick?: () => void;
   onLoginClick?: () => void;
   currentUser?: AuthUser | null;
   savedCount: number;
-  currentView: 'home' | 'course' | 'saved';
+  currentView: 'home' | 'course' | 'saved' | 'live' | 'updates';
   courseName?: string;
   totalBatches?: number;
 }
@@ -20,6 +22,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onSearchClick,
   onHomeClick,
   onSavedClick,
+  onLiveClick,
+  onUpdatesClick,
   onTelegramClick,
   onWhatsAppClick,
   onLoginClick,
@@ -39,7 +43,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-2 sm:gap-4">
         {/* Left: Brand Logo + Tracked Wordmark */}
         <div className="flex items-center gap-2.5 shrink-0">
-          {currentView === 'saved' && (
+          {(currentView === 'saved' || currentView === 'live' || currentView === 'updates') && (
             <button
               onClick={onHomeClick}
               className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 transition cursor-pointer"
@@ -85,11 +89,37 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
         </div>
 
-        {/* Right: PARMAR ACADEMY descriptor + Compact Actions */}
+        {/* Right: Live, Updates, Saved, Account */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <span className="hidden xs:inline-block sm:inline-block text-[11px] font-medium tracking-[0.18em] uppercase text-zinc-400 mr-1">
-            PARMAR ACADEMY
-          </span>
+          {onLiveClick && (
+            <button
+              onClick={onLiveClick}
+              className={`hidden sm:flex min-h-[38px] px-2.5 rounded-xl border text-xs items-center gap-1.5 transition cursor-pointer ${
+                currentView === 'live'
+                  ? 'bg-rose-500 text-white border-rose-400 font-semibold'
+                  : 'bg-[#0d0d10] hover:bg-zinc-900 text-zinc-300 border-white/10'
+              }`}
+              title="Live Classes"
+            >
+              <Radio className="w-3.5 h-3.5 text-rose-400" />
+              <span className="hidden lg:inline">Live</span>
+            </button>
+          )}
+
+          {onUpdatesClick && (
+            <button
+              onClick={onUpdatesClick}
+              className={`hidden sm:flex min-h-[38px] px-2.5 rounded-xl border text-xs items-center gap-1.5 transition cursor-pointer ${
+                currentView === 'updates'
+                  ? 'bg-amber-400 text-black border-amber-300 font-semibold'
+                  : 'bg-[#0d0d10] hover:bg-zinc-900 text-zinc-300 border-white/10'
+              }`}
+              title="Current Affairs & Magazines"
+            >
+              <Newspaper className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden lg:inline">Updates</span>
+            </button>
+          )}
 
           {/* Saved Batches */}
           <button

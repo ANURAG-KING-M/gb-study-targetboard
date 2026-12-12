@@ -20,9 +20,20 @@ import {
   ShieldCheck,
   Radio,
   ExternalLink,
-  RotateCw
+  RotateCw,
+  Calendar,
+  Clock,
+  Bell
 } from 'lucide-react';
-import { Course, CourseDetailResponse, TreeNode, LectureVideo, LecturePdf, ActiveVideoState } from '../types';
+import {
+  Course,
+  CourseDetailResponse,
+  TreeNode,
+  LectureVideo,
+  LecturePdf,
+  ActiveVideoState,
+  LiveClassItem
+} from '../types';
 import { StreamPlayer } from './StreamPlayer';
 
 interface CourseDetailViewProps {
@@ -31,6 +42,10 @@ interface CourseDetailViewProps {
   loading: boolean;
   detailError?: string;
   onRetryDetail?: () => void;
+  loadingFolder?: boolean;
+  folderError?: string;
+  onOpenFolder?: (node: TreeNode) => void;
+  onRetryFolder?: (node: TreeNode) => void;
   onBack: () => void;
   isSaved: boolean;
   onToggleSave: (course: Course) => void;
@@ -90,6 +105,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   loading,
   detailError,
   onRetryDetail,
+  loadingFolder = false,
+  folderError,
+  onOpenFolder,
+  onRetryFolder,
   onBack,
   isSaved,
   onToggleSave,
@@ -111,7 +130,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   const [folderPathIds, setFolderPathIds] = useState<string[]>([]);
   const [mediaTab, setMediaTab] = useState<'videos' | 'pdfs'>('videos');
   const [localSearch, setLocalSearch] = useState<string>('');
-  const [iframeError, setIframeError] = useState<boolean>(false);
+  const [playerError, setPlayerError] = useState<string>('');
 
   // Reset folder drill-down when switching batches
   useEffect(() => {
@@ -122,7 +141,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
 
   // Auto-scroll smoothly to inline video player when lecture starts
   useEffect(() => {
-    setIframeError(false);
+    setPlayerError('');
     if (activeVideo && activeVideo.assetId) {
       setTimeout(() => {
         const el = document.getElementById('active-video-player');
@@ -183,7 +202,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         }
 
         for (const v of node.videos || []) {
-          if (/\blive\b|लाइव/i.test(v.title)) {
+          if (v.isLive || /\blive\b|लाइव/i.test(v.title)) {
             lives.push({ video: v, chapter: chapterLabel });
           }
           if (q && v.title.toLowerCase().includes(q)) {
@@ -205,15 +224,47 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
     }
 
     walk(tree, [], []);
+
+    const batchLiveClasses: LiveClassItem[] = Array.isArray(detailData?.liveClasses)
+      ? detailData.liveClasses
+      : [];
+    const seenLiveAssets = new Set<string>(batchLiveClasses.map((l) => l.asset).filter(Boolean));
+    const combinedLives: Array<{
+      video: LectureVideo;
+      chapter: string;
+      liveStatus?: 'live' | 'upcoming' | 'recorded';
+      dateAndTime?: string;
+      duration?: string;
+      pdfLink?: string;
+    }> = [
+      ...batchLiveClasses.map((lc) => ({
+        video: {
+          title: lc.title,
+          asset: lc.asset,
+          isLive: lc.isLive,
+          streamUrl: lc.streamUrl,
+          streamType: lc.streamType,
+          fallbackUrls: lc.fallbackUrls
+        },
+        chapter: lc.courseName || course.name,
+        liveStatus: lc.liveStatus,
+        dateAndTime: lc.dateAndTime,
+        duration: lc.duration,
+        pdfLink: lc.pdfLink
+      })),
+      ...lives.filter((l) => !seenLiveAssets.has(l.video.asset))
+    ];
+
     return {
-      liveLectures: lives,
+      liveLectures: combinedLives,
       allPdfs: pdfs,
       searchResults: { matchedFolders, matchedVideos, matchedPdfs }
     };
-  }, [tree, localSearch]);
+  }, [tree, localSearch, detailData?.liveClasses, course.name]);
 
   const handleOpenFolder = (node: TreeNode) => {
     setFolderPathIds((prev) => [...prev, node.id]);
+    onOpenFolder?.(node);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -221,7 +272,11 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
     if (depthIndex < 0) {
       setFolderPathIds([]);
     } else {
+      const targetNode = pathNodes[depthIndex];
       setFolderPathIds((prev) => prev.slice(0, depthIndex + 1));
+      if (targetNode) {
+        onOpenFolder?.(targetNode);
+      }
     }
   };
 
@@ -327,9 +382,12 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
             /^https?:\/\//i.test(rawSrc) || (rawSrc.startsWith('/api/') && !rawSrc.startsWith('//'))
               ? rawSrc
               : '';
+          const externalSafeUrl = [rawSrc, ...(activeVideo.fallbackUrls || [])].find((u) =>
+            /^https?:\/\//i.test(String(u || '').trim())
+          );
           const displayError =
             activeVideo.error ||
-            (iframeError ? 'Unable to load the video stream inside the player. Please retry.' : '');
+            (playerError ? `${playerError} Please retry or sign in with Parmar Academy.` : '');
 
           return (
             <div
@@ -427,7 +485,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                       )}
                       <button
                         onClick={() => {
-                          setIframeError(false);
+                          setPlayerError('');
                           onRetryVideo?.();
                         }}
                         className="py-2 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
@@ -435,6 +493,16 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                         <RefreshCw className="w-3.5 h-3.5" />
                         <span>Retry Stream</span>
                       </button>
+                      {externalSafeUrl && (
+                        <a
+                          href={externalSafeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="py-2 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium transition"
+                        >
+                          Open Direct Link
+                        </a>
+                      )}
                     </div>
                   </div>
                 ) : (
@@ -443,7 +511,9 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     fallbackUrls={activeVideo.fallbackUrls}
                     streamType={activeVideo.streamType}
                     title={activeVideo.title}
-                    onPlaybackError={() => setIframeError(true)}
+                    onPlaybackError={(reason) =>
+                      setPlayerError(reason || 'Unable to load the video stream inside the player.')
+                    }
                   />
                 )}
               </div>
@@ -474,10 +544,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
           </div>
         ) : sectionTab === 'live' ? (
           /* LIVE TAB */
-          <div className="space-y-3">
+          <div className="space-y-4">
             <div className="flex items-center gap-2 text-rose-400 text-sm font-semibold">
               <Radio className="w-4 h-4" />
-              <span>Live & Streamed Sessions ({liveLectures.length})</span>
+              <span>Live &amp; Streamed Sessions ({liveLectures.length})</span>
             </div>
 
             {liveLectures.length > 0 ? (
@@ -497,14 +567,50 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                           <Radio className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">{item.video.title}</p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {item.liveStatus === 'live' && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold uppercase tracking-wider">
+                                LIVE
+                              </span>
+                            )}
+                            {item.liveStatus === 'upcoming' && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black text-[10px] font-bold uppercase tracking-wider">
+                                UPCOMING
+                              </span>
+                            )}
+                            {item.dateAndTime && (
+                              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+                                <Clock className="w-3 h-3" />
+                                <span>{item.dateAndTime}</span>
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-sm font-semibold text-white truncate mt-0.5">{item.video.title}</p>
                           <p className="text-xs text-zinc-400 truncate mt-0.5">{item.chapter}</p>
                         </div>
                       </div>
-                      <button className="btn-white-primary px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer">
-                        <Play className="w-3 h-3 fill-current" />
-                        <span>{isCurrent ? 'Playing' : 'Watch'}</span>
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {item.pdfLink && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onViewPdf(
+                                { title: `${item.video.title} - Notes`, link: item.pdfLink },
+                                item.chapter,
+                                idx + 1
+                              );
+                            }}
+                            className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-zinc-200 text-xs font-semibold cursor-pointer hidden sm:inline-flex"
+                          >
+                            PDF
+                          </button>
+                        )}
+                        <button className="btn-white-primary px-3.5 py-2 rounded-xl text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer">
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>{isCurrent ? 'Playing' : 'Watch'}</span>
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -523,6 +629,50 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   <Folder className="w-3.5 h-3.5" />
                   <span>Browse Content Folders</span>
                 </button>
+              </div>
+            )}
+
+            {Array.isArray(detailData?.dailyUpdates) && detailData.dailyUpdates.length > 0 && (
+              <div className="pt-2 space-y-2.5">
+                <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                  <Bell className="w-4 h-4" />
+                  <span>Batch Announcements &amp; Updates ({detailData.dailyUpdates.length})</span>
+                </div>
+                {detailData.dailyUpdates.map((notice, idx) => (
+                  <div key={`${notice.id}_${idx}`} className="p-4 rounded-2xl oled-card space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                      <span className="font-semibold text-amber-400">{notice.author || 'Parmar Academy'}</span>
+                      {notice.addedOn && (
+                        <span className="inline-flex items-center gap-1">
+                          <Calendar className="w-3 h-3" />
+                          <span>{notice.addedOn}</span>
+                        </span>
+                      )}
+                    </div>
+                    <h4 className="text-sm font-semibold text-white">{notice.title}</h4>
+                    {notice.summary && (
+                      <p className="text-xs text-zinc-300 leading-relaxed whitespace-pre-line">{notice.summary}</p>
+                    )}
+                    {notice.links.length > 0 && (
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {notice.links.map((href, linkIdx) =>
+                          /^https?:\/\//i.test(href) ? (
+                            <a
+                              key={`${href}_${linkIdx}`}
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="py-1.5 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-sky-300 text-xs font-medium inline-flex items-center gap-1.5"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>{notice.links.length > 1 ? `Link ${linkIdx + 1}` : 'Open Link'}</span>
+                            </a>
+                          ) : null
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -576,28 +726,36 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
           <div className="space-y-5">
             {/* Breadcrumb bar when inside a subfolder */}
             {pathNodes.length > 0 && !localSearch && (
-              <div className="flex items-center gap-1.5 flex-wrap text-xs text-zinc-400 bg-[#0a0a0d] border border-white/10 rounded-xl px-3.5 py-2.5">
-                <button
-                  onClick={() => handleBreadcrumbClick(-1)}
-                  className="hover:text-white font-medium transition cursor-pointer"
-                >
-                  All Folders
-                </button>
-                {pathNodes.map((node, idx) => (
-                  <React.Fragment key={node.id}>
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
-                    <button
-                      onClick={() => handleBreadcrumbClick(idx)}
-                      className={`truncate max-w-[200px] cursor-pointer transition ${
-                        idx === pathNodes.length - 1
-                          ? 'text-amber-400 font-semibold'
-                          : 'hover:text-white'
-                      }`}
-                    >
-                      {node.name}
-                    </button>
-                  </React.Fragment>
-                ))}
+              <div className="flex items-center justify-between gap-2 flex-wrap bg-[#0a0a0d] border border-white/10 rounded-xl px-3.5 py-2.5">
+                <div className="flex items-center gap-1.5 flex-wrap text-xs text-zinc-400">
+                  <button
+                    onClick={() => handleBreadcrumbClick(-1)}
+                    className="hover:text-white font-medium transition cursor-pointer"
+                  >
+                    All Folders
+                  </button>
+                  {pathNodes.map((node, idx) => (
+                    <React.Fragment key={node.id}>
+                      <ChevronRight className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+                      <button
+                        onClick={() => handleBreadcrumbClick(idx)}
+                        className={`truncate max-w-[200px] cursor-pointer transition ${
+                          idx === pathNodes.length - 1
+                            ? 'text-amber-400 font-semibold'
+                            : 'hover:text-white'
+                        }`}
+                      >
+                        {node.name}
+                      </button>
+                    </React.Fragment>
+                  ))}
+                </div>
+                {loadingFolder && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-400 font-medium">
+                    <RotateCw className="w-3 h-3 animate-spin" />
+                    <span>Syncing folder...</span>
+                  </span>
+                )}
               </div>
             )}
 
@@ -639,6 +797,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                         onClick={() => {
                           setLocalSearch('');
                           setFolderPathIds(item.pathIds);
+                          onOpenFolder?.(item.node);
                         }}
                         className="oled-row rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer"
                       >
@@ -903,33 +1062,99 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                   </div>
                 )}
 
-                {visibleSubfolders.length === 0 && currentVideos.length === 0 && currentPdfs.length === 0 && (
-                  <div className="p-8 text-center rounded-2xl oled-card space-y-2">
-                    <BookOpen className="w-9 h-9 text-zinc-600 mx-auto" />
-                    <p className="text-sm font-medium text-zinc-300">This folder is currently empty.</p>
-                    <button
-                      onClick={() => handleBreadcrumbClick(pathNodes.length - 2)}
-                      className="text-xs text-amber-400 hover:underline cursor-pointer"
-                    >
-                      Go back
-                    </button>
+                {folderError && currentFolder && (
+                  <div className="p-4 rounded-2xl bg-rose-950/30 border border-rose-500/30 flex items-center justify-between gap-3 text-xs text-rose-200">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span className="truncate">{folderError}</span>
+                    </div>
+                    {onRetryFolder && (
+                      <button
+                        onClick={() => onRetryFolder(currentFolder)}
+                        className="px-3 py-1.5 rounded-xl bg-white text-black font-semibold text-xs flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Retry</span>
+                      </button>
+                    )}
                   </div>
                 )}
+
+                {loadingFolder &&
+                  visibleSubfolders.length === 0 &&
+                  currentVideos.length === 0 &&
+                  currentPdfs.length === 0 && (
+                    <div className="p-8 text-center rounded-2xl oled-card space-y-3">
+                      <div className="w-7 h-7 border-2 border-white/20 border-t-amber-400 rounded-full animate-spin mx-auto" />
+                      <p className="text-xs sm:text-sm text-zinc-300 font-medium">
+                        Fetching folder lectures, subfolders &amp; streams...
+                      </p>
+                    </div>
+                  )}
+
+                {!loadingFolder &&
+                  visibleSubfolders.length === 0 &&
+                  currentVideos.length === 0 &&
+                  currentPdfs.length === 0 && (
+                    <div className="p-8 text-center rounded-2xl oled-card space-y-3">
+                      <BookOpen className="w-9 h-9 text-zinc-600 mx-auto" />
+                      <p className="text-sm font-medium text-zinc-300">
+                        {folderError ? 'Unable to load this folder right now.' : 'This folder is currently empty.'}
+                      </p>
+                      <div className="flex items-center justify-center gap-3">
+                        {currentFolder && onRetryFolder && (
+                          <button
+                            onClick={() => onRetryFolder(currentFolder)}
+                            className="px-3.5 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Refresh Folder</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleBreadcrumbClick(pathNodes.length - 2)}
+                          className="text-xs text-amber-400 hover:underline cursor-pointer"
+                        >
+                          Go back
+                        </button>
+                      </div>
+                    </div>
+                  )}
               </div>
             ) : (
               <div className="p-10 text-center rounded-2xl oled-card space-y-3">
                 <BookOpen className="w-10 h-10 text-zinc-600 mx-auto" />
-                <h4 className="text-base font-semibold text-white">Batch Content Scheduled</h4>
+                <h4 className="text-base font-semibold text-white">No Public Content Available Yet</h4>
                 <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                  Lectures and panel notes for this batch will appear automatically once published.
+                  Lectures and panel notes for this batch will appear automatically once published, or sign in with an enrolled Parmar Academy OTP/password account to sync full batch folders.
                 </p>
-                <button
-                  onClick={onJoinTelegram}
-                  className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Join Telegram for Updates</span>
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                  {onRetryDetail && (
+                    <button
+                      onClick={onRetryDetail}
+                      className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Refresh Batch</span>
+                    </button>
+                  )}
+                  {onOpenLogin && (
+                    <button
+                      onClick={onOpenLogin}
+                      className="btn-white-primary py-2.5 px-4 rounded-xl font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Sync Enrolled Account</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={onJoinTelegram}
+                    className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Telegram</span>
+                  </button>
+                </div>
               </div>
             )}
 

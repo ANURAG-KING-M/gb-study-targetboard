@@ -11,16 +11,15 @@ import {
   RefreshCw,
   AlertCircle,
   Lock,
-  Mail
+  Mail,
+  User
 } from 'lucide-react';
 import { Course, CourseDetailResponse, LectureVideo, LecturePdf, TreeNode, ActiveVideoState } from './types';
 import {
   AuthUser,
-  AUTH_STORAGE_KEY,
   loadStoredAuthSession,
   saveStoredAuthSession,
-  clearStoredAuthSession,
-  isStoredSessionExpired
+  clearStoredAuthSession
 } from './utils/authSession';
 import { isInspectionBlocked, onInspectionBlocked } from './utils/antiInspect';
 import { Navbar } from './components/Navbar';
@@ -33,12 +32,14 @@ import { PdfModal } from './components/PdfModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { Footer } from './components/Footer';
+import { LiveClassesView, DailyUpdatesView } from './components/LiveUpdatesView';
 
 const SYNCED_CATALOG_SNAPSHOT_KEY = 'l2r_synced_batches_snapshot';
 
 function matchesCategory(course: Course, cat: string): boolean {
   if (cat === 'all') return true;
   if (cat === 'enrolled') return Boolean(course.enrolled || course.unlockedForAll);
+  if (cat === 'free') return course.price === 0 || course.isPaid === false;
   const text = `${course.name || ''} ${course.title || ''} ${course.group || ''}`.toLowerCase();
   if (cat === 'ssc') return text.includes('ssc') || text.includes('cgl') || text.includes('chsl') || text.includes('mts') || text.includes('cpo') || text.includes('steno');
   if (cat === 'railway') return text.includes('railway') || text.includes('ntpc') || text.includes('rrb') || text.includes('group d') || text.includes('alp');
@@ -48,7 +49,9 @@ function matchesCategory(course: Course, cat: string): boolean {
 }
 
 function buildAuthHeaders(token: string | null, userId?: string | null): Record<string, string> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest'
+  };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -56,6 +59,28 @@ function buildAuthHeaders(token: string | null, userId?: string | null): Record<
     headers['X-User-ID'] = userId;
   }
   return headers;
+}
+
+function updateTreeNodeById(nodes: TreeNode[], targetId: string, updated: TreeNode): TreeNode[] {
+  return (nodes || []).map((node) => {
+    if (node.id === targetId) {
+      return {
+        ...node,
+        ...updated,
+        children: updated.children ?? node.children ?? [],
+        videos: updated.videos ?? node.videos ?? [],
+        pdfs: updated.pdfs ?? node.pdfs ?? [],
+        tests: updated.tests ?? node.tests ?? []
+      };
+    }
+    if (node.children && node.children.length > 0) {
+      return {
+        ...node,
+        children: updateTreeNodeById(node.children, targetId, updated)
+      };
+    }
+    return node;
+  });
 }
 
 export default function App() {
@@ -72,12 +97,14 @@ export default function App() {
   const [loadingCourses, setLoadingCourses] = useState<boolean>(true);
   const [coursesError, setCoursesError] = useState<string>('');
 
-  // Restore persisted Parmar Academy session synchronously on app load
+  // Restore in-memory session synchronously if already present, and verify HttpOnly cookie on mount
   const [initialSession] = useState(() => loadStoredAuthSession());
+  const [authChecking, setAuthChecking] = useState<boolean>(() => !initialSession);
   const [authToken, setAuthToken] = useState<string | null>(() => initialSession?.token ?? null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => Boolean(initialSession));
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
-  const [loginMethod, setLoginMethod] = useState<'otp' | 'password'>('otp');
+  const [loginMethod, setLoginMethod] = useState<'account' | 'otp' | 'password'>('account');
+  const [accountId, setAccountId] = useState<string>('');
   const [phone, setPhone] = useState<string>(() => initialSession?.user.phone ?? '');
   const [identifier, setIdentifier] = useState<string>('');
   const [password, setPassword] = useState<string>('');
@@ -99,7 +126,9 @@ export default function App() {
     try {
       const res = await fetch('/api/sync-batches', {
         method: 'POST',
-        headers: buildAuthHeaders(token, userId)
+        credentials: 'include',
+        headers: buildAuthHeaders(token, userId),
+        signal: AbortSignal.timeout(90000)
       });
       if (res.ok) {
         const data = await res.json().catch(() => null);
@@ -111,7 +140,7 @@ export default function App() {
           const syncedCount = Number(data.syncedCount || 0);
           setSyncStatusText(
             syncedCount > 0
-              ? `Synced ${syncedCount} enrolled batch(es) to permanent database.`
+              ? `Synced ${syncedCount} batch(es) and active session ready.`
               : 'Catalog synced and ready for all users.'
           );
           return;
@@ -179,6 +208,68 @@ export default function App() {
     }
   };
 
+  // Handle Quick Account / User ID Login (automatically generates & binds session token + user ID)
+  const handleAccountLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanAccount = accountId.trim();
+    if (cleanAccount.length < 2) {
+      setAuthError('Please enter your User ID, Account ID, mobile number, or email.');
+      return;
+    }
+
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      const res = await fetch('/api/auth/account', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({ accountId: cleanAccount })
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setAuthError('Authentication service is temporarily unavailable. Please retry in a moment.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setAuthError(data.message || data.error || 'Unable to generate session for this account.');
+        return;
+      }
+
+      const resolvedToken = String(data.token || '').trim();
+      const resolvedUserId = String(data.userId || data.user?.userid || '').trim();
+      const userObj = data.user || {};
+
+      if (resolvedToken && resolvedUserId) {
+        const user: AuthUser = {
+          userId: resolvedUserId,
+          phone: String(userObj.phone || ''),
+          ...(userObj.email ? { email: String(userObj.email) } : {}),
+          name: String(userObj.name || cleanAccount),
+          accountType: 'account'
+        };
+        saveStoredAuthSession(resolvedToken, user);
+        setAuthToken(resolvedToken);
+        setIsAuthenticated(true);
+        setCurrentUser(user);
+        setPhone(user.phone);
+        setAuthStep('success');
+        await syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId);
+        setShowLoginModal(false);
+      } else {
+        setAuthError('Unexpected response while generating session credentials.');
+      }
+    } catch {
+      setAuthError('Network error while generating session. Please check your connection and retry.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
   // Handle Verify OTP against Parmar Academy API proxy
   const handleVerifyOtp = async (e?: React.FormEvent | React.MouseEvent) => {
     if (e) e.preventDefault();
@@ -195,7 +286,11 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/verify-otp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
         body: JSON.stringify({ mobile: cleanPhone, code: cleanOtp })
       });
       const contentType = res.headers.get('content-type') || '';
@@ -218,7 +313,8 @@ export default function App() {
           ...(resolvedUserId ? { userId: resolvedUserId } : {}),
           phone: userObj?.phone || cleanPhone,
           ...(userObj?.email ? { email: userObj.email } : {}),
-          name: userObj?.name || `Student (${cleanPhone.slice(-4)})`
+          name: userObj?.name || `Student (${cleanPhone.slice(-4)})`,
+          accountType: 'parmar'
         };
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
@@ -253,7 +349,11 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
         body: JSON.stringify({ identifier: cleanIdentifier, password: cleanPassword })
       });
       const contentType = res.headers.get('content-type') || '';
@@ -276,7 +376,8 @@ export default function App() {
           ...(resolvedUserId ? { userId: resolvedUserId } : {}),
           phone: String(userObj?.phone || ''),
           ...(userObj?.email ? { email: String(userObj.email) } : {}),
-          name: String(userObj?.name || cleanIdentifier)
+          name: String(userObj?.name || cleanIdentifier),
+          accountType: 'parmar'
         };
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
@@ -311,9 +412,14 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(() => {
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(authToken, currentUser?.userId)
+    }).catch(() => {});
     clearAuthSessionState();
     setShowLoginModal(true);
-  }, [clearAuthSessionState]);
+  }, [authToken, currentUser?.userId, clearAuthSessionState]);
 
   const openLoginModal = useCallback(() => {
     setAuthError('');
@@ -325,60 +431,54 @@ export default function App() {
     setShowLoginModal(true);
   }, [authToken, isAuthenticated, currentUser, authStep]);
 
-  // Validate restored token against backend on startup & sync login/logout across tabs
+  // Restore & validate active server session (HttpOnly cookie) into React memory on startup
   useEffect(() => {
     let cancelled = false;
     const stored = loadStoredAuthSession();
-    if (stored?.token) {
-      fetch('/api/auth/session', {
-        method: 'GET',
-        headers: buildAuthHeaders(stored.token, stored.user.userId)
+    fetch('/api/auth/session', {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildAuthHeaders(stored?.token ?? null, stored?.user.userId)
+    })
+      .then(async (res) => {
+        if (cancelled) return;
+        const payload = await res.json().catch(() => null);
+        if (res.ok && payload?.authenticated && payload?.token) {
+          const user: AuthUser = {
+            ...(payload.userId ? { userId: String(payload.userId) } : {}),
+            phone: String(payload.user?.phone || ''),
+            ...(payload.user?.email ? { email: String(payload.user.email) } : {}),
+            name: String(payload.user?.name || payload.userId || 'Student'),
+            ...(payload.user?.accountType ? { accountType: payload.user.accountType } : {})
+          };
+          saveStoredAuthSession(String(payload.token), user);
+          setAuthToken(String(payload.token));
+          setIsAuthenticated(true);
+          setCurrentUser(user);
+          setPhone(user.phone);
+          setAuthStep('success');
+        } else if (res.status === 401 && payload?.valid === false) {
+          clearAuthSessionState();
+        }
       })
-        .then(async (res) => {
-          if (cancelled) return;
-          if (res.status === 401) {
-            const payload = await res.json().catch(() => ({}));
-            if (payload?.valid === false) {
-              clearAuthSessionState();
-            }
-          }
-        })
-        .catch(() => {
-          // Keep locally restored non-expired session if network is temporarily offline
-        });
-    }
+      .catch(() => {
+        // Keep in-memory session if temporarily offline
+      })
+      .finally(() => {
+        if (!cancelled) setAuthChecking(false);
+      });
 
-    const handleStorageChange = (e: StorageEvent) => {
-      if (e.key !== AUTH_STORAGE_KEY) return;
-      const latest = loadStoredAuthSession();
-      if (latest && !isStoredSessionExpired(latest)) {
-        setAuthToken(latest.token);
-        setIsAuthenticated(true);
-        setCurrentUser(latest.user);
-        setPhone(latest.user.phone);
-        setAuthStep('success');
-      } else {
-        setAuthToken(null);
-        setIsAuthenticated(false);
-        setCurrentUser(null);
-        setPhone('');
-        setOtp('');
-        setPassword('');
-        setAuthStep('phone');
-      }
-    };
-
-    window.addEventListener('storage', handleStorageChange);
     return () => {
       cancelled = true;
-      window.removeEventListener('storage', handleStorageChange);
     };
   }, [clearAuthSessionState]);
 
-  // Active view: 'home' | 'course' | 'saved'
-  const [view, setView] = useState<'home' | 'course' | 'saved'>(() => {
+  // Active view: 'home' | 'course' | 'saved' | 'live' | 'updates'
+  const [view, setView] = useState<'home' | 'course' | 'saved' | 'live' | 'updates'>(() => {
     if (typeof window !== 'undefined') {
       if (window.location.hash === '#saved') return 'saved';
+      if (window.location.hash === '#live') return 'live';
+      if (window.location.hash === '#updates') return 'updates';
     }
     return 'home';
   });
@@ -388,6 +488,8 @@ export default function App() {
   const [courseDetail, setCourseDetail] = useState<CourseDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string>('');
+  const [loadingFolder, setLoadingFolder] = useState<boolean>(false);
+  const [folderError, setFolderError] = useState<string>('');
 
   // Saved / Bookmarked courses in localStorage
   const [savedCourses, setSavedCourses] = useState<Course[]>(() => {
@@ -418,15 +520,10 @@ export default function App() {
   const [communityModalMode, setCommunityModalMode] = useState<CommunityModalMode>('community');
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
 
-  // Sequential startup flow: closing community popup checks auth and opens Parmar Academy login gate if unauthenticated
+  // Closing community popup goes straight to dashboard (login remains available anytime via header/course card)
   const handleCloseCommunityPopup = useCallback(() => {
     setShowTelegramModal(false);
-    if (!authToken || !isAuthenticated) {
-      setAuthError('');
-      setAuthStep((prev) => (prev === 'otp' ? 'otp' : 'phone'));
-      setShowLoginModal(true);
-    }
-  }, [authToken, isAuthenticated]);
+  }, []);
 
   const openTelegramPopup = () => {
     setCommunityModalMode('telegram');
@@ -464,7 +561,11 @@ export default function App() {
       setCoursesError('');
 
       const headers = buildAuthHeaders(authToken, currentUser?.userId);
-      const res = await fetch('/api/courses', { headers });
+      const res = await fetch('/api/courses', {
+        credentials: 'include',
+        headers,
+        signal: AbortSignal.timeout(15000)
+      });
       if (!res.ok) {
         try {
           const snapshot = localStorage.getItem(SYNCED_CATALOG_SNAPSHOT_KEY);
@@ -545,7 +646,12 @@ export default function App() {
     } catch {}
   };
 
-  // Open a course (with optional history push for clean back-button navigation)
+  const courseAbortRef = useRef<AbortController | null>(null);
+  const courseLoadSeqRef = useRef<number>(0);
+  const folderAbortRef = useRef<AbortController | null>(null);
+  const folderLoadSeqRef = useRef<number>(0);
+
+  // Open a course dynamically using active session credentials & aborting stale requests
   const handleOpenCourse = useCallback(async (course: Course, options?: { pushHistory?: boolean }) => {
     const shouldPushHistory = options?.pushHistory !== false;
     if (shouldPushHistory && typeof window !== 'undefined') {
@@ -555,11 +661,31 @@ export default function App() {
       }
     }
 
+    if (courseAbortRef.current) {
+      courseAbortRef.current.abort();
+    }
+    if (folderAbortRef.current) {
+      folderAbortRef.current.abort();
+    }
+    folderLoadSeqRef.current++;
+
+    const controller = new AbortController();
+    courseAbortRef.current = controller;
+    const reqSeq = ++courseLoadSeqRef.current;
+
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+    }, 15000);
+
     setSelectedCourse(course);
+    setCourseDetail(null);
     setView('course');
     setActiveVideo(null);
     setShowVideoModal(false);
     setDetailError('');
+    setFolderError('');
+    setLoadingFolder(false);
+    setLoadingDetail(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     // Store in continue learning
@@ -568,19 +694,30 @@ export default function App() {
       localStorage.setItem('l2r_study_last_course_parmar', JSON.stringify(course));
     } catch {}
 
-    // Fetch live Parmar Academy course details & lectures
+    // Fetch live Parmar Academy course details, folders, videos, live streams & PDFs
     try {
-      setLoadingDetail(true);
       const headers = buildAuthHeaders(authToken, currentUser?.userId);
-      const res = await fetch(`/api/course/${encodeURIComponent(course.id)}`, { headers });
+      const res = await fetch(`/api/course/${encodeURIComponent(course.id)}`, {
+        credentials: 'include',
+        headers,
+        signal: controller.signal
+      });
+
+      if (reqSeq !== courseLoadSeqRef.current) return;
 
       if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
         setCourseDetail(null);
-        setDetailError('Unable to load batch curriculum right now. Please check your connection and retry.');
+        setDetailError(
+          errPayload?.error ||
+            'Unable to load batch curriculum right now. Please check your connection and retry.'
+        );
         return;
       }
 
       const detail: CourseDetailResponse = await res.json();
+      if (reqSeq !== courseLoadSeqRef.current) return;
+
       setCourseDetail(detail);
       if (detail?.course) {
         const mergedSelected: Course = {
@@ -593,15 +730,109 @@ export default function App() {
           prev.map((c) => (c.id === course.id ? { ...c, ...mergedSelected } : c))
         );
       }
-    } catch {
+    } catch (err: any) {
+      if (reqSeq !== courseLoadSeqRef.current) return;
       setCourseDetail(null);
-      setDetailError('Unable to load batch curriculum right now. Please retry.');
+      setDetailError(
+        err?.name === 'AbortError'
+          ? 'Loading batch content timed out. Please retry.'
+          : 'Unable to load batch curriculum right now. Please retry.'
+      );
     } finally {
-      setLoadingDetail(false);
+      window.clearTimeout(timeoutId);
+      if (reqSeq === courseLoadSeqRef.current) {
+        setLoadingDetail(false);
+      }
     }
   }, [authToken, currentUser?.userId]);
 
+  // Dynamically fetch selected folder's subfolders, lectures, PDFs, and pre-resolved video streams
+  const handleOpenFolder = useCallback(
+    async (node: TreeNode) => {
+      const activeCourseId = selectedCourse?.id;
+      if (!activeCourseId || !node?.id) return;
+
+      if (folderAbortRef.current) {
+        folderAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      folderAbortRef.current = controller;
+      const reqSeq = ++folderLoadSeqRef.current;
+
+      const timeoutId = window.setTimeout(() => {
+        controller.abort();
+      }, 15000);
+
+      setFolderError('');
+      setLoadingFolder(true);
+
+      try {
+        const headers = buildAuthHeaders(authToken, currentUser?.userId);
+        const res = await fetch(
+          `/api/course/${encodeURIComponent(activeCourseId)}/folder/${encodeURIComponent(node.id)}`,
+          {
+            credentials: 'include',
+            headers,
+            signal: controller.signal
+          }
+        );
+
+        if (reqSeq !== folderLoadSeqRef.current) return;
+
+        if (!res.ok) {
+          const errPayload = await res.json().catch(() => ({}));
+          setFolderError(
+            errPayload?.error || 'Unable to fetch updated contents for this folder.'
+          );
+          return;
+        }
+
+        const payload = await res.json();
+        if (reqSeq !== folderLoadSeqRef.current) return;
+
+        const updatedNode: TreeNode = payload?.folder || {
+          ...node,
+          children: Array.isArray(payload?.children) ? payload.children : node.children || [],
+          videos: Array.isArray(payload?.videos) ? payload.videos : node.videos || [],
+          pdfs: Array.isArray(payload?.pdfs) ? payload.pdfs : node.pdfs || [],
+          tests: Array.isArray(payload?.tests) ? payload.tests : node.tests || []
+        };
+
+        setCourseDetail((prev) => {
+          if (!prev || prev.course_id !== activeCourseId) return prev;
+          return {
+            ...prev,
+            tree: updateTreeNodeById(prev.tree || [], node.id, updatedNode)
+          };
+        });
+      } catch (err: any) {
+        if (reqSeq !== folderLoadSeqRef.current) return;
+        setFolderError(
+          err?.name === 'AbortError'
+            ? 'Loading folder contents timed out. Please retry.'
+            : 'Network error while loading folder contents.'
+        );
+      } finally {
+        window.clearTimeout(timeoutId);
+        if (reqSeq === folderLoadSeqRef.current) {
+          setLoadingFolder(false);
+        }
+      }
+    },
+    [selectedCourse?.id, authToken, currentUser?.userId]
+  );
+
   const navigateToHome = useCallback((pushHistory = true) => {
+    if (courseAbortRef.current) {
+      courseAbortRef.current.abort();
+    }
+    if (folderAbortRef.current) {
+      folderAbortRef.current.abort();
+    }
+    courseLoadSeqRef.current++;
+    folderLoadSeqRef.current++;
+    setLoadingDetail(false);
+    setLoadingFolder(false);
     if (pushHistory && typeof window !== 'undefined' && window.location.hash) {
       window.history.pushState(
         { view: 'home', courseId: null },
@@ -615,10 +846,50 @@ export default function App() {
   }, []);
 
   const navigateToSaved = useCallback((pushHistory = true) => {
+    if (courseAbortRef.current) {
+      courseAbortRef.current.abort();
+    }
+    if (folderAbortRef.current) {
+      folderAbortRef.current.abort();
+    }
+    courseLoadSeqRef.current++;
+    folderLoadSeqRef.current++;
+    setLoadingDetail(false);
+    setLoadingFolder(false);
     if (pushHistory && typeof window !== 'undefined' && window.location.hash !== '#saved') {
       window.history.pushState({ view: 'saved', courseId: null }, '', '#saved');
     }
     setView('saved');
+    setShowVideoModal(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const navigateToLive = useCallback((pushHistory = true) => {
+    if (courseAbortRef.current) courseAbortRef.current.abort();
+    if (folderAbortRef.current) folderAbortRef.current.abort();
+    courseLoadSeqRef.current++;
+    folderLoadSeqRef.current++;
+    setLoadingDetail(false);
+    setLoadingFolder(false);
+    if (pushHistory && typeof window !== 'undefined' && window.location.hash !== '#live') {
+      window.history.pushState({ view: 'live', courseId: null }, '', '#live');
+    }
+    setView('live');
+    setShowVideoModal(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const navigateToUpdates = useCallback((pushHistory = true) => {
+    if (courseAbortRef.current) courseAbortRef.current.abort();
+    if (folderAbortRef.current) folderAbortRef.current.abort();
+    courseLoadSeqRef.current++;
+    folderLoadSeqRef.current++;
+    setLoadingDetail(false);
+    setLoadingFolder(false);
+    if (pushHistory && typeof window !== 'undefined' && window.location.hash !== '#updates') {
+      window.history.pushState({ view: 'updates', courseId: null }, '', '#updates');
+    }
+    setView('updates');
     setShowVideoModal(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
@@ -645,8 +916,11 @@ export default function App() {
     if (found) {
       initialHashRestoredRef.current = true;
       handleOpenCourse(found, { pushHistory: false });
+    } else if (!loadingCourses && targetId) {
+      initialHashRestoredRef.current = true;
+      handleOpenCourse({ id: targetId, name: 'Parmar Academy Batch' }, { pushHistory: false });
     }
-  }, [courses, lastCourse, handleOpenCourse]);
+  }, [courses, lastCourse, loadingCourses, handleOpenCourse]);
 
   // Handle browser/mobile Back & Forward navigation without resetting auth state
   useEffect(() => {
@@ -664,6 +938,16 @@ export default function App() {
       }
       if (hash === '#saved') {
         setView('saved');
+        setShowVideoModal(false);
+        return;
+      }
+      if (hash === '#live') {
+        setView('live');
+        setShowVideoModal(false);
+        return;
+      }
+      if (hash === '#updates') {
+        setView('updates');
         setShowVideoModal(false);
         return;
       }
@@ -748,10 +1032,19 @@ export default function App() {
       const refreshQuery = forceRefresh ? '&refresh=1' : '';
       const res = await fetch(
         `/api/video?asset=${encodeURIComponent(video.asset)}&title=${encodeURIComponent(video.title)}${refreshQuery}`,
-        { headers }
+        { credentials: 'include', headers }
       );
       const data = await res.json().catch(() => ({}));
       const resolvedUrl = data?.embed_url || data?.video_url || '';
+
+      const fallbackHintUrls = Array.isArray(video.fallbackUrls) ? video.fallbackUrls : [];
+      const combinedFallbacks = Array.from(
+        new Set([
+          ...(Array.isArray(data?.fallback_urls) ? data.fallback_urls : []),
+          ...(video.streamUrl ? [video.streamUrl] : []),
+          ...fallbackHintUrls
+        ].filter(Boolean))
+      );
 
       if (res.ok && resolvedUrl) {
         setActiveVideo({
@@ -762,10 +1055,28 @@ export default function App() {
           loading: false,
           videoUrl: resolvedUrl,
           embedUrl: resolvedUrl,
-          fallbackUrls: Array.isArray(data.fallback_urls) ? data.fallback_urls : undefined,
-          streamType: data.stream_type,
+          fallbackUrls: combinedFallbacks,
+          streamType: data.stream_type || video.streamType,
           error: undefined,
-          requiresAuth: false
+          requiresAuth: Boolean(data?.requiresUpstreamAuth)
+        });
+        if (view !== 'course') {
+          setShowVideoModal(true);
+        }
+      } else if (video.streamUrl || fallbackHintUrls.length > 0) {
+        const primaryFallback = video.streamUrl || fallbackHintUrls[0];
+        setActiveVideo({
+          assetId: video.asset,
+          title: video.title,
+          courseTitle,
+          index,
+          loading: false,
+          videoUrl: primaryFallback,
+          embedUrl: primaryFallback,
+          fallbackUrls: combinedFallbacks,
+          streamType: video.streamType,
+          error: undefined,
+          requiresAuth: Boolean(data?.requiresAuth || data?.requiresUpstreamAuth || res.status === 401)
         });
       } else {
         if (data?.tokenExpired && authToken) {
@@ -786,17 +1097,35 @@ export default function App() {
         });
       }
     } catch {
-      setActiveVideo({
-        assetId: video.asset,
-        title: video.title,
-        courseTitle,
-        index,
-        loading: false,
-        videoUrl: '',
-        embedUrl: '',
-        error: 'Network error while resolving lecture stream. Please check your connection and retry.',
-        requiresAuth: false
-      });
+      const fallbackHintUrls = Array.isArray(video.fallbackUrls) ? video.fallbackUrls : [];
+      if (video.streamUrl || fallbackHintUrls.length > 0) {
+        const primaryFallback = video.streamUrl || fallbackHintUrls[0];
+        setActiveVideo({
+          assetId: video.asset,
+          title: video.title,
+          courseTitle,
+          index,
+          loading: false,
+          videoUrl: primaryFallback,
+          embedUrl: primaryFallback,
+          fallbackUrls: Array.from(new Set([primaryFallback, ...fallbackHintUrls].filter(Boolean))),
+          streamType: video.streamType,
+          error: undefined,
+          requiresAuth: false
+        });
+      } else {
+        setActiveVideo({
+          assetId: video.asset,
+          title: video.title,
+          courseTitle,
+          index,
+          loading: false,
+          videoUrl: '',
+          embedUrl: '',
+          error: 'Network error while resolving lecture stream. Please check your connection and retry.',
+          requiresAuth: false
+        });
+      }
     }
   };
 
@@ -815,8 +1144,9 @@ export default function App() {
   // Refresh open course curriculum & retry locked video automatically after Parmar Academy login
   useEffect(() => {
     if (!authToken) return;
-    if (view === 'course' && selectedCourse) {
+    if (view === 'course' && selectedCourse && !loadingDetail) {
       fetch(`/api/course/${encodeURIComponent(selectedCourse.id)}`, {
+        credentials: 'include',
         headers: buildAuthHeaders(authToken, currentUser?.userId)
       })
         .then((res) => (res.ok ? res.json() : null))
@@ -880,17 +1210,20 @@ export default function App() {
   }
 
   const hasEnrolledOrUnlocked = courses.some((c) => Boolean(c.enrolled || c.unlockedForAll));
+  const hasFreeSeries = courses.some((c) => c.price === 0 || c.isPaid === false);
   const categoryTabs = [
     { id: 'all', label: 'All Batches' },
     ...(hasEnrolledOrUnlocked ? [{ id: 'enrolled', label: 'Unlocked & Enrolled' }] : []),
+    ...(hasFreeSeries ? [{ id: 'free', label: 'Free Series' }] : []),
     { id: 'ssc', label: 'SSC' },
     { id: 'railway', label: 'Railway' },
     { id: 'state', label: 'State Exams' },
     { id: 'combo', label: 'Combo' }
   ];
 
-  const isAuthGateBlocked = !isAuthenticated || !authToken;
-  const shouldRenderAuthModal = showLoginModal || (isAuthGateBlocked && !showTelegramModal);
+  const isAuthGateBlocked = false;
+  const shouldRenderAuthModal = showLoginModal;
+  void authChecking;
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 flex flex-col selection:bg-amber-400 selection:text-black">
@@ -971,13 +1304,18 @@ export default function App() {
                     <p className="text-xs text-zinc-300 mt-1">
                       Account: <span className="font-mono text-white font-semibold">{currentUser.name}</span>
                     </p>
+                    {currentUser.userId && (
+                      <p className="text-[11px] text-zinc-400 mt-0.5 font-mono">
+                        Session ID: {currentUser.userId}
+                      </p>
+                    )}
                     {currentUser.phone && (
                       <p className="text-xs text-zinc-400 mt-0.5 font-mono">
                         +91 {currentUser.phone}
                       </p>
                     )}
                     <p className="text-[11px] text-zinc-400 mt-1.5">
-                      {syncStatusText || 'Synced with Parmar Academy API and saved permanently for all portal users.'}
+                      {syncStatusText || 'Session token active and synced with Parmar Academy.'}
                     </p>
                   </div>
                   <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
@@ -1008,8 +1346,22 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {/* Method Toggle: OTP | Password */}
-                  <div className="bg-[#0d0d10] border border-white/10 rounded-xl p-1 grid grid-cols-2 gap-1">
+                  {/* Method Toggle: Account ID | Mobile OTP | Password */}
+                  <div className="bg-[#0d0d10] border border-white/10 rounded-xl p-1 grid grid-cols-3 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMethod('account');
+                        setAuthError('');
+                      }}
+                      className={`min-h-[36px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        loginMethod === 'account'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      Account / ID
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -1036,11 +1388,58 @@ export default function App() {
                           : 'text-zinc-400 hover:text-white'
                       }`}
                     >
-                      Password Login
+                      Password
                     </button>
                   </div>
 
-                  {loginMethod === 'password' ? (
+                  {loginMethod === 'account' ? (
+                    <form onSubmit={handleAccountLogin} className="space-y-4">
+                      <p className="text-xs text-zinc-400 leading-relaxed">
+                        Sign in with your User ID, Student Account, phone, or email. A session token and user ID are generated automatically.
+                      </p>
+
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          User ID or Account Identifier
+                        </label>
+                        <div className="relative">
+                          <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={accountId}
+                            onChange={(e) => {
+                              setAccountId(e.target.value);
+                              if (authError) setAuthError('');
+                            }}
+                            placeholder="e.g. Student ID, phone, or email"
+                            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-white/40"
+                            autoFocus
+                          />
+                        </div>
+                      </div>
+
+                      {authError && (
+                        <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
+                          {authError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={authLoading || accountId.trim().length < 2}
+                        className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                      >
+                        {authLoading ? (
+                          <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                        ) : (
+                          <>
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Continue &amp; Generate Session</span>
+                          </>
+                        )}
+                      </button>
+                    </form>
+                  ) : loginMethod === 'password' ? (
                     <form onSubmit={handlePasswordLogin} className="space-y-4">
                       <p className="text-xs text-zinc-400 leading-relaxed">
                         Sign in with your Parmar Academy registered phone or email &amp; password to sync enrolled batches.
@@ -1328,6 +1727,8 @@ export default function App() {
               onSearchClick={() => setShowSearchModal(true)}
               onHomeClick={() => navigateToHome()}
               onSavedClick={() => navigateToSaved()}
+              onLiveClick={() => navigateToLive()}
+              onUpdatesClick={() => navigateToUpdates()}
               onTelegramClick={openTelegramPopup}
               onWhatsAppClick={openWhatsAppPopup}
               onLoginClick={openLoginModal}
@@ -1477,6 +1878,10 @@ export default function App() {
             loading={loadingDetail}
             detailError={detailError}
             onRetryDetail={() => handleOpenCourse(selectedCourse)}
+            loadingFolder={loadingFolder}
+            folderError={folderError}
+            onOpenFolder={handleOpenFolder}
+            onRetryFolder={handleOpenFolder}
             onBack={() => navigateToHome()}
             isSaved={savedCourses.some(sc => sc.id === selectedCourse.id)}
             onToggleSave={handleToggleSave}
@@ -1506,15 +1911,38 @@ export default function App() {
             onClearAll={handleClearSaved}
           />
         )}
+
+        {/* VIEW 4: LIVE CLASSES VIEW */}
+        {view === 'live' && (
+          <LiveClassesView
+            authHeaders={buildAuthHeaders(authToken, currentUser?.userId)}
+            onPlayVideo={(video, chapterTitle, index, courseOverride) =>
+              handlePlayVideo(video, chapterTitle, index, courseOverride)
+            }
+            onViewPdf={handleViewPdf}
+            onOpenCourse={(course) => handleOpenCourse(course)}
+            onBack={() => navigateToHome()}
+          />
+        )}
+
+        {/* VIEW 5: DAILY UPDATES VIEW */}
+        {view === 'updates' && (
+          <DailyUpdatesView
+            onViewPdf={handleViewPdf}
+            onBack={() => navigateToHome()}
+          />
+        )}
           </main>
 
-          {/* Footer (shown on Home & Saved) */}
+          {/* Footer (shown on Home, Saved, Live & Updates) */}
           {view !== 'course' && (
             <Footer
               onTelegramClick={openTelegramPopup}
               onWhatsAppClick={openWhatsAppPopup}
               onHomeClick={() => navigateToHome()}
               onSavedClick={() => navigateToSaved()}
+              onLiveClick={() => navigateToLive()}
+              onUpdatesClick={() => navigateToUpdates()}
             />
           )}
 
@@ -1524,6 +1952,8 @@ export default function App() {
             onHomeClick={() => navigateToHome()}
             onSearchClick={() => setShowSearchModal(true)}
             onSavedClick={() => navigateToSaved()}
+            onLiveClick={() => navigateToLive()}
+            onUpdatesClick={() => navigateToUpdates()}
             onTelegramClick={openTelegramPopup}
             onWhatsAppClick={openWhatsAppPopup}
             savedCount={savedCourses.length}

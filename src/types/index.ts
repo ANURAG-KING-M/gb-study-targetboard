@@ -25,6 +25,10 @@ export interface Course {
 export interface LectureVideo {
   title: string;
   asset: string;
+  isLive?: boolean;
+  streamUrl?: string;
+  streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
+  fallbackUrls?: string[];
 }
 
 export interface ActiveVideoState {
@@ -86,3 +90,49 @@ export interface SearchIndexItem {
     type: 'video' | 'pdf';
   }>;
 }
+
+export interface LiveClassItem {
+  id: string;
+  title: string;
+  courseId: string;
+  courseName: string;
+  chapterName?: string;
+  thumbnail?: string;
+  asset: string;
+  pdfLink?: string;
+  startTime?: string;
+  status: 'live' | 'upcoming' | 'recorded';
+}
+
+export interface DailyUpdateCA {
+  id: string;
+  title: string;
+  date?: string;
+  thumbnail?: string;
+  pdfLink: string;
+}
+
+export interface DailyUpdateMagazine {
+  id: string;
+  title: string;
+  description?: string;
+  thumbnail?: string;
+  pdfLink: string;
+  isSample?: boolean;
+}
+
+export interface DailyUpdateNotice {
+  id: string;
+  title: string;
+  date?: string;
+  description?: string;
+  pdfLink?: string;
+}
+
+export interface DailyUpdatesResponse {
+  status: string;
+  currentAffairs: DailyUpdateCA[];
+  magazines: DailyUpdateMagazine[];
+  notices: DailyUpdateNotice[];
+}
+

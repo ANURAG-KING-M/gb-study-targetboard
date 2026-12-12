@@ -6,13 +6,17 @@ interface FooterProps {
   onWhatsAppClick?: () => void;
   onHomeClick: () => void;
   onSavedClick: () => void;
+  onLiveClick?: () => void;
+  onUpdatesClick?: () => void;
 }
 
 export const Footer: React.FC<FooterProps> = ({
   onTelegramClick,
   onWhatsAppClick,
   onHomeClick,
-  onSavedClick
+  onSavedClick,
+  onLiveClick,
+  onUpdatesClick
 }) => {
   return (
     <footer className="mt-14 border-t border-white/10 bg-[#050507] pb-20 sm:pb-8 pt-8">
@@ -37,10 +41,20 @@ export const Footer: React.FC<FooterProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-5 text-xs sm:text-sm font-medium text-zinc-400">
+          <div className="flex flex-wrap items-center justify-center gap-4 sm:gap-5 text-xs sm:text-sm font-medium text-zinc-400">
             <button onClick={onHomeClick} className="hover:text-white transition cursor-pointer min-h-[44px]">
               All Batches
             </button>
+            {onLiveClick && (
+              <button onClick={onLiveClick} className="hover:text-rose-400 transition cursor-pointer min-h-[44px]">
+                Live Classes
+              </button>
+            )}
+            {onUpdatesClick && (
+              <button onClick={onUpdatesClick} className="hover:text-amber-400 transition cursor-pointer min-h-[44px]">
+                CA &amp; Magazines
+              </button>
+            )}
             <button onClick={onSavedClick} className="hover:text-white transition cursor-pointer min-h-[44px]">
               Saved Batches
             </button>
