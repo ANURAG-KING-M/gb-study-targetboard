@@ -61,6 +61,15 @@ export interface TreeNode {
   total_items?: number;
 }
 
+export interface BatchDailyNotice {
+  id: string;
+  title: string;
+  author?: string;
+  addedOn?: string;
+  summary?: string;
+  links: string[];
+}
+
 export interface CourseDetailResponse {
   status: string;
   code: number;
@@ -71,6 +80,8 @@ export interface CourseDetailResponse {
   raw_tree?: any;
   catalog?: Record<string, any>;
   folder_content?: any;
+  liveClasses?: LiveClassItem[];
+  dailyUpdates?: BatchDailyNotice[];
 }
 
 export interface SearchIndexItem {
@@ -102,6 +113,13 @@ export interface LiveClassItem {
   pdfLink?: string;
   startTime?: string;
   status: 'live' | 'upcoming' | 'recorded';
+  isLive?: boolean;
+  streamUrl?: string;
+  streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
+  fallbackUrls?: string[];
+  liveStatus?: 'live' | 'upcoming' | 'recorded';
+  dateAndTime?: string;
+  duration?: string;
 }
 
 export interface DailyUpdateCA {

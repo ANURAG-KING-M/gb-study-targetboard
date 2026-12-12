@@ -5,6 +5,22 @@ import crypto from 'crypto';
 import net from 'net';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'url';
+import {
+  saveCloudAccountTokens,
+  getCloudAccountByUserId,
+  getCloudPinAccount,
+  saveCloudPinAccount,
+  saveCloudSession,
+  getCloudSession,
+  deleteCloudSession,
+  saveCloudBatch,
+  loadAllCloudBatches,
+  loadSingleCloudBatch,
+  normalizePinUsername,
+  isValidPinInput,
+  verifyPinConstantTime,
+  hashSessionToken
+} from './server/firebaseStore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,7 +35,7 @@ const PARMAR_FALLBACK_THUMB =
 const APPX_DEFAULT_KEY = Buffer.from('638udh3829162018', 'utf8');
 const APPX_DEFAULT_IV = Buffer.from('fedcba9876543210', 'utf8');
 const SESSION_COOKIE_NAME = 'l2r_sid';
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
 const DATA_DIR = path.resolve(__dirname, 'data');
@@ -103,6 +119,7 @@ interface SessionUserProfile {
   email: string;
   name: string;
   accountType: 'parmar' | 'account';
+  username?: string;
 }
 
 interface ServerAuthSession {
@@ -110,6 +127,10 @@ interface ServerAuthSession {
   sessionToken: string;
   userId: string;
   upstreamToken?: string;
+  refreshToken?: string;
+  tokenExpiresAt?: number;
+  deviceId?: string;
+  username?: string;
   upstreamUserId?: string;
   user: SessionUserProfile;
   createdAt: number;
@@ -291,6 +312,79 @@ function saveSyncedDb(): void {
   } catch {
     // Keep in-memory syncedDb if filesystem is read-only
   }
+}
+
+let cloudHydrationPromise: Promise<void> | null = null;
+let cloudHydratedOnce = false;
+
+async function hydrateSyncedDbFromCloud(force = false): Promise<void> {
+  if (cloudHydratedOnce && !force) return;
+  if (cloudHydrationPromise) return cloudHydrationPromise;
+
+  cloudHydrationPromise = (async () => {
+    try {
+      const cloudBatches = await loadAllCloudBatches();
+      let changed = false;
+
+      for (const [cid, cloudRecord] of Object.entries(cloudBatches)) {
+        const local = syncedDb.batches[cid];
+        const reconciledCloudTree = reconcileTreeWithStoredStreams(
+          cloudRecord.tree || [],
+          cloudRecord.videoStreams || {},
+          cid
+        );
+
+        if (!local) {
+          syncedDb.batches[cid] = {
+            course: cloudRecord.course,
+            tree: reconciledCloudTree,
+            videoStreams: cloudRecord.videoStreams || {},
+            syncedAt: cloudRecord.syncedAt || Date.now()
+          };
+          changed = true;
+        } else if (
+          (cloudRecord.syncedAt > (local.syncedAt || 0) &&
+            (reconciledCloudTree.length > 0 || Object.keys(cloudRecord.videoStreams || {}).length > 0)) ||
+          (reconciledCloudTree.length > local.tree.length && !treeHasUnloadedFolders(reconciledCloudTree))
+        ) {
+          const mergedStreams = { ...(local.videoStreams || {}), ...(cloudRecord.videoStreams || {}) };
+          const mergedTree = reconcileTreeWithStoredStreams(
+            mergeCourseTrees(reconciledCloudTree, local.tree || []),
+            mergedStreams,
+            cid
+          );
+          syncedDb.batches[cid] = {
+            course: mergeCourseRecords(local.course, cloudRecord.course),
+            tree: mergedTree,
+            videoStreams: mergedStreams,
+            syncedAt: Math.max(local.syncedAt || 0, cloudRecord.syncedAt || 0)
+          };
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        syncedDb.updatedAt = Date.now();
+        saveSyncedDb();
+      }
+
+      // Seed any already-synced local batches not yet present in Firebase so first deploy has them in cloud too
+      const missingInCloud = Object.entries(syncedDb.batches).filter(
+        ([cid, rec]) => !cloudBatches[cid] && (rec.tree?.length > 0 || Object.keys(rec.videoStreams || {}).length > 0)
+      );
+      for (const [cid, rec] of missingInCloud) {
+        await saveCloudBatch(cid, rec).catch(() => false);
+      }
+
+      cloudHydratedOnce = true;
+    } catch {
+      // Non-fatal if offline
+    } finally {
+      cloudHydrationPromise = null;
+    }
+  })();
+
+  return cloudHydrationPromise;
 }
 
 function isValidCourseId(id: string): boolean {
@@ -489,6 +583,10 @@ function issueServerSession(params: {
   userId: string;
   user: SessionUserProfile;
   upstreamToken?: string | null;
+  refreshToken?: string | null;
+  tokenExpiresAt?: number;
+  deviceId?: string | null;
+  username?: string | null;
   upstreamUserId?: string | null;
 }): ServerAuthSession {
   pruneExpiredSessions();
@@ -500,13 +598,38 @@ function issueServerSession(params: {
     sessionToken,
     userId: params.userId,
     ...(params.upstreamToken ? { upstreamToken: params.upstreamToken } : {}),
+    ...(params.refreshToken ? { refreshToken: params.refreshToken } : {}),
+    ...(params.tokenExpiresAt ? { tokenExpiresAt: params.tokenExpiresAt } : {}),
+    ...(params.deviceId ? { deviceId: params.deviceId } : {}),
+    ...(params.username ? { username: params.username } : {}),
     ...(params.upstreamUserId ? { upstreamUserId: params.upstreamUserId } : {}),
-    user: params.user,
+    user: {
+      ...params.user,
+      ...(params.username ? { username: params.username } : {})
+    },
     createdAt: Date.now(),
     expiresAt
   };
   sessionStore.set(sessionId, session);
   return session;
+}
+
+async function persistSessionToCloud(session: ServerAuthSession): Promise<void> {
+  await saveCloudSession({
+    sessionId: session.sessionId,
+    sessionTokenHash: hashSessionToken(session.sessionToken),
+    userId: session.userId,
+    ...(session.upstreamUserId ? { upstreamUserId: session.upstreamUserId } : {}),
+    ...(session.upstreamToken ? { upstreamToken: session.upstreamToken } : {}),
+    ...(session.refreshToken ? { refreshToken: session.refreshToken } : {}),
+    ...(session.tokenExpiresAt ? { tokenExpiresAt: session.tokenExpiresAt } : {}),
+    ...(session.deviceId ? { deviceId: session.deviceId } : {}),
+    ...(session.username ? { username: session.username } : {}),
+    user: session.user,
+    createdAt: session.createdAt,
+    expiresAt: session.expiresAt,
+    updatedAt: Date.now()
+  }).catch(() => false);
 }
 
 function verifyMutationOrigin(req: express.Request): boolean {
@@ -539,6 +662,15 @@ function decodeJwtPayload(token: string): Record<string, any> | null {
   }
 }
 
+function extractJwtExpiryMs(token: string | null | undefined): number | undefined {
+  if (!token || typeof token !== 'string') return undefined;
+  const payload = decodeJwtPayload(token);
+  if (typeof payload?.exp === 'number' && Number.isFinite(payload.exp)) {
+    return payload.exp * 1000;
+  }
+  return undefined;
+}
+
 function isJwtExpired(token: string): boolean {
   const payload = decodeJwtPayload(token);
   if (typeof payload?.exp === 'number' && Number.isFinite(payload.exp)) {
@@ -556,6 +688,222 @@ function extractUserIdFromJwt(token: string | null): string | null {
     return String(candidate).trim();
   }
   return null;
+}
+
+function extractUpstreamTokensFromPayload(json: any): {
+  upstreamToken: string;
+  refreshToken: string;
+  tokenExpiresAt: number;
+} {
+  const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
+  const upstreamToken = String(
+    data?.token || data?.jwt || data?.access_token || data?.accessToken || json?.token || json?.access_token || ''
+  ).trim();
+  const refreshToken = String(
+    data?.refresh_token ||
+      data?.refreshToken ||
+      data?.jwt_refresh_token ||
+      json?.refresh_token ||
+      json?.refreshToken ||
+      ''
+  ).trim();
+  const tokenExpiresAt =
+    extractJwtExpiryMs(upstreamToken) ?? Date.now() + 90 * 24 * 60 * 60 * 1000;
+  return { upstreamToken, refreshToken, tokenExpiresAt };
+}
+
+const TOKEN_REFRESH_LEAD_MS = 7 * 24 * 60 * 60 * 1000;
+const lastUpstreamRefreshAttempt = new Map<string, number>();
+
+async function ensureFreshUpstreamToken(
+  session: ServerAuthSession,
+  forceAttempt = false
+): Promise<boolean> {
+  if (!session.upstreamToken || !session.upstreamUserId) return false;
+  const expMs = extractJwtExpiryMs(session.upstreamToken) ?? session.tokenExpiresAt;
+  const nearingExpiry = typeof expMs === 'number' && Date.now() >= expMs - TOKEN_REFRESH_LEAD_MS;
+  if (!forceAttempt && !nearingExpiry) return false;
+
+  const userKey = session.upstreamUserId;
+  const lastTry = lastUpstreamRefreshAttempt.get(userKey) || 0;
+  if (!forceAttempt && Date.now() - lastTry < 60 * 1000) {
+    return false;
+  }
+  lastUpstreamRefreshAttempt.set(userKey, Date.now());
+
+  // 1. Check Firebase in case another session/domain already stored a fresher upstream token
+  const cloudAcc = await getCloudAccountByUserId(userKey).catch(() => null);
+  if (cloudAcc?.upstreamToken && cloudAcc.upstreamToken !== session.upstreamToken) {
+    const cloudExp = extractJwtExpiryMs(cloudAcc.upstreamToken) ?? cloudAcc.tokenExpiresAt ?? 0;
+    const currentExp = expMs ?? 0;
+    if (cloudExp > Math.max(currentExp, Date.now() + 10_000)) {
+      session.upstreamToken = cloudAcc.upstreamToken;
+      session.refreshToken = cloudAcc.refreshToken || session.refreshToken;
+      session.tokenExpiresAt = cloudExp;
+      sessionStore.set(session.sessionId, session);
+      await persistSessionToCloud(session);
+      return true;
+    }
+  }
+
+  const candidateRefreshToken = session.refreshToken || cloudAcc?.refreshToken || '';
+  if (!candidateRefreshToken) return false;
+
+  const authHeaders = buildAppxAuthHeaders(session.upstreamToken, session.upstreamUserId);
+  const endpoints = [
+    { url: `${PARMAR_API_BASE}/post/refreshToken`, method: 'POST' },
+    { url: `${PARMAR_API_BASE}/post/refresh_token`, method: 'POST' },
+    { url: `${PARMAR_API_BASE}/post/renewToken`, method: 'POST' },
+    {
+      url: `${PARMAR_API_BASE}/get/refreshToken?refresh_token=${encodeURIComponent(candidateRefreshToken)}&userid=${encodeURIComponent(session.upstreamUserId)}`,
+      method: 'GET'
+    }
+  ];
+
+  for (const ep of endpoints) {
+    try {
+      const res = await fetch(ep.url, {
+        method: ep.method,
+        headers:
+          ep.method === 'POST'
+            ? { ...authHeaders, 'Content-Type': 'application/x-www-form-urlencoded' }
+            : authHeaders,
+        ...(ep.method === 'POST'
+          ? {
+              body: new URLSearchParams({
+                refresh_token: candidateRefreshToken,
+                userid: session.upstreamUserId,
+                device_id: session.deviceId || getStableDeviceId(session.upstreamUserId)
+              }).toString()
+            }
+          : {}),
+        signal: AbortSignal.timeout(6000)
+      });
+      if (!res.ok) continue;
+      const json: any = await res.json().catch(() => null);
+      const { upstreamToken: newToken, refreshToken: newRefresh, tokenExpiresAt } =
+        extractUpstreamTokensFromPayload(json);
+      if (newToken && newToken !== session.upstreamToken) {
+        session.upstreamToken = newToken;
+        session.refreshToken = newRefresh || candidateRefreshToken;
+        session.tokenExpiresAt = tokenExpiresAt;
+        sessionStore.set(session.sessionId, session);
+        await Promise.all([
+          persistSessionToCloud(session),
+          saveCloudAccountTokens({
+            upstreamUserId: session.upstreamUserId,
+            upstreamToken: newToken,
+            refreshToken: session.refreshToken,
+            tokenExpiresAt,
+            deviceId: session.deviceId,
+            username: session.username,
+            user: session.user,
+            updatedAt: Date.now()
+          })
+        ]).catch(() => {});
+        return true;
+      }
+    } catch {
+      // Try next refresh endpoint
+    }
+  }
+
+  return false;
+}
+
+async function resolveServerSessionToken(
+  token: string | null | undefined
+): Promise<ServerAuthSession | null> {
+  const mem = verifyServerSessionToken(token);
+  if (mem) return mem;
+
+  if (!token || typeof token !== 'string' || !token.startsWith('l2r.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const sid = typeof parsed?.sid === 'string' ? parsed.sid.trim() : '';
+    if (!/^[a-f0-9]{16,96}$/.test(sid)) return null;
+
+    const cloud = await getCloudSession(sid);
+    if (!cloud || !cloud.expiresAt || cloud.expiresAt <= Date.now()) {
+      return null;
+    }
+    const candidateHash = hashSessionToken(token);
+    if (!verifyPinConstantTime(cloud.sessionTokenHash, candidateHash)) {
+      return null;
+    }
+
+    const restored: ServerAuthSession = {
+      sessionId: cloud.sessionId,
+      sessionToken: token,
+      userId: cloud.userId,
+      ...(cloud.upstreamUserId ? { upstreamUserId: cloud.upstreamUserId } : {}),
+      ...(cloud.upstreamToken ? { upstreamToken: cloud.upstreamToken } : {}),
+      ...(cloud.refreshToken ? { refreshToken: cloud.refreshToken } : {}),
+      ...(cloud.tokenExpiresAt ? { tokenExpiresAt: cloud.tokenExpiresAt } : {}),
+      ...(cloud.deviceId ? { deviceId: cloud.deviceId } : {}),
+      ...(cloud.username ? { username: cloud.username } : {}),
+      user: {
+        ...cloud.user,
+        ...(cloud.username ? { username: cloud.username } : {})
+      },
+      createdAt: cloud.createdAt,
+      expiresAt: cloud.expiresAt
+    };
+    sessionStore.set(sid, restored);
+    return restored;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAuthContext(req: express.Request): Promise<{
+  token: string | null;
+  userId: string | null;
+  appSession: ServerAuthSession | null;
+}> {
+  const bearerToken = extractRequestBearerToken(req);
+  const cookies = parseRequestCookies(req);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
+
+  const appSession =
+    (await resolveServerSessionToken(bearerToken)) ||
+    (await resolveServerSessionToken(cookieToken));
+
+  const envToken = process.env.PARMAR_TOKEN?.trim() || null;
+  const envUserId = process.env.PARMAR_USER_ID?.trim() || null;
+
+  const headerUserId = req.headers['x-user-id'];
+  const cleanHeaderUserId =
+    typeof headerUserId === 'string' && headerUserId.trim() && headerUserId !== 'null'
+      ? headerUserId.trim()
+      : null;
+
+  if (appSession) {
+    if (appSession.upstreamToken && appSession.upstreamUserId) {
+      await ensureFreshUpstreamToken(appSession).catch(() => false);
+    }
+    const upstreamToken = appSession.upstreamToken || envToken;
+    const resolvedUserId =
+      appSession.upstreamUserId ||
+      appSession.userId ||
+      cleanHeaderUserId ||
+      extractUserIdFromJwt(upstreamToken) ||
+      envUserId;
+    return {
+      token: upstreamToken,
+      userId: resolvedUserId,
+      appSession
+    };
+  }
+
+  const directAppxToken = bearerToken && !bearerToken.startsWith('l2r.') ? bearerToken : null;
+  const token = directAppxToken || envToken;
+  const userId = cleanHeaderUserId || extractUserIdFromJwt(token) || envUserId;
+
+  return { token, userId, appSession: null };
 }
 
 function extractAuthContext(req: express.Request): {
@@ -1202,6 +1550,11 @@ function upsertSyncedBatch(
   syncedDb.updatedAt = Date.now();
   saveSyncedDb();
 
+  // Persist synced batch curriculum & stream map in Firebase for instant cross-domain loading
+  if (mergedTree.length > 0 || Object.keys(mergedStreams).length > 0) {
+    saveCloudBatch(course.id, syncedDb.batches[course.id]).catch(() => false);
+  }
+
   // Invalidate stale public/user caches for this batch so all users see updated tree immediately
   for (const key of courseDetailCache.keys()) {
     if (key.startsWith(`${course.id}:`)) {
@@ -1742,9 +2095,10 @@ async function buildFolderContentsTree(
   streamCollector?: Record<string, StoredVideoStream>,
   parentId = '-1',
   depth = 0,
-  visited = new Set<string>()
+  visited = new Set<string>(),
+  maxDepth = 4
 ): Promise<{ children: any[]; videos: any[]; pdfs: any[] }> {
-  if (depth > 4 || visited.has(parentId)) {
+  if (depth > maxDepth || visited.has(parentId)) {
     return { children: [], videos: [], pdfs: [] };
   }
   visited.add(parentId);
@@ -1764,28 +2118,53 @@ async function buildFolderContentsTree(
   const media = registerAppxItemsToMedia(mediaItems, courseId, '', parentId === '-1' ? '' : parentId, streamCollector);
 
   const children: any[] = [];
-  const CONCURRENCY = 4;
-  for (let i = 0; i < folderItems.length; i += CONCURRENCY) {
-    const chunk = folderItems.slice(i, i + CONCURRENCY);
-    const resolved = await Promise.all(
-      chunk.map(async (fItem: any) => {
-        const fid = String(fItem.id).trim();
-        const fname = String(fItem.Title || fItem.title || fItem.name || 'Folder').trim();
-        if (!fid) return null;
-        const sub = await buildFolderContentsTree(courseId, headers, streamCollector, fid, depth + 1, visited);
-        return {
-          id: `fld_${fid}`,
-          name: fname,
-          children: sub.children,
-          videos: sub.videos,
-          pdfs: sub.pdfs,
-          tests: [],
-          total_items: sub.children.length + sub.videos.length + sub.pdfs.length
-        };
-      })
-    );
-    for (const node of resolved) {
-      if (node) children.push(node);
+  if (depth >= maxDepth) {
+    for (const fItem of folderItems) {
+      const fid = String(fItem?.id ?? '').trim();
+      const fname = String(fItem?.Title || fItem?.title || fItem?.name || 'Folder').trim();
+      if (!fid) continue;
+      children.push({
+        id: `fld_${fid}`,
+        name: fname,
+        children: [],
+        videos: [],
+        pdfs: [],
+        tests: [],
+        total_items: Number(fItem?.total_items || fItem?.item_count || 0)
+      });
+    }
+  } else {
+    const CONCURRENCY = 4;
+    for (let i = 0; i < folderItems.length; i += CONCURRENCY) {
+      const chunk = folderItems.slice(i, i + CONCURRENCY);
+      const resolved = await Promise.all(
+        chunk.map(async (fItem: any) => {
+          const fid = String(fItem.id).trim();
+          const fname = String(fItem.Title || fItem.title || fItem.name || 'Folder').trim();
+          if (!fid) return null;
+          const sub = await buildFolderContentsTree(
+            courseId,
+            headers,
+            streamCollector,
+            fid,
+            depth + 1,
+            visited,
+            maxDepth
+          );
+          return {
+            id: `fld_${fid}`,
+            name: fname,
+            children: sub.children,
+            videos: sub.videos,
+            pdfs: sub.pdfs,
+            tests: [],
+            total_items: sub.children.length + sub.videos.length + sub.pdfs.length
+          };
+        })
+      );
+      for (const node of resolved) {
+        if (node) children.push(node);
+      }
     }
   }
 
@@ -2081,6 +2460,254 @@ function computeTreeStats(nodes: any[]): { folders: number; videos: number; pdfs
   return { folders, videos, pdfs, tests };
 }
 
+async function buildAuthenticatedShallowTree(
+  courseId: string,
+  token: string,
+  userId: string,
+  streamCollector: Record<string, StoredVideoStream>
+): Promise<{ tree: any[]; tests: any[]; hasLazyFolders: boolean }> {
+  const authHeaders = buildAppxAuthHeaders(token, userId);
+
+  const [subjects, testsRes, liveSupplement] = await Promise.all([
+    fetchAllAppxRecords(
+      (start) =>
+        `${PARMAR_API_BASE}/get/allsubjectfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&start=${start}`,
+      authHeaders,
+      9000
+    ),
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/test_seriesbycourseid?courseid=${encodeURIComponent(courseId)}&userid=${encodeURIComponent(userId)}&folder_wise_course=0&start=-1`,
+      { headers: authHeaders },
+      7000
+    ),
+    fetchCourseLiveAndPreviousVideos(courseId, authHeaders).catch(() => ({
+      liveItems: [],
+      prevLiveItems: []
+    }))
+  ]);
+
+  const tests = Array.isArray(testsRes?.data) ? testsRes.data : [];
+  let builtTree: any[] = [];
+  let hasLazyFolders = false;
+
+  if (subjects.length === 0) {
+    const folderRoot = await buildFolderContentsTree(courseId, authHeaders, streamCollector, '-1', 0, new Set(), 0);
+    builtTree = [...folderRoot.children];
+    if (folderRoot.children.length > 0) hasLazyFolders = true;
+    if (folderRoot.videos.length > 0 || folderRoot.pdfs.length > 0) {
+      builtTree.unshift({
+        id: `parmar_folder_${courseId}`,
+        name: 'Batch Lectures & Notes',
+        children: [],
+        videos: folderRoot.videos,
+        pdfs: folderRoot.pdfs,
+        tests,
+        total_items: folderRoot.videos.length + folderRoot.pdfs.length
+      });
+    }
+  } else {
+    const subjectNodes: any[] = [];
+    const SUB_CONCURRENCY = 4;
+
+    for (let i = 0; i < subjects.length; i += SUB_CONCURRENCY) {
+      const subChunk = subjects.slice(i, i + SUB_CONCURRENCY);
+      const resolvedChunk = await Promise.all(
+        subChunk.map(async (sub: any) => {
+          const subjectId = String(sub?.subjectid ?? sub?.id ?? '').trim();
+          const subjectName = String(sub?.subject_name || sub?.title || 'Subject').trim();
+          if (!subjectId) return null;
+
+          const topics = await fetchAllAppxRecords(
+            (start) =>
+              `${PARMAR_API_BASE}/get/alltopicfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&start=${start}`,
+            authHeaders,
+            9000
+          );
+
+          if (topics.length === 0) {
+            const directItems = await fetchTopicItemsAll(courseId, subjectId, '-1', authHeaders);
+            const media = registerAppxItemsToMedia(directItems, courseId, subjectId, '-1', streamCollector);
+            return {
+              id: `sub_${subjectId}`,
+              name: subjectName,
+              children: [],
+              videos: media.videos,
+              pdfs: media.pdfs,
+              tests: [],
+              total_items: media.videos.length + media.pdfs.length
+            };
+          }
+
+          hasLazyFolders = true;
+          const topicNodes = topics
+            .map((top: any) => {
+              const topicId = String(top?.topicid ?? top?.id ?? '').trim();
+              const topicName = String(top?.topic_name || top?.title || 'Chapter').trim();
+              if (!topicId) return null;
+              return {
+                id: `top_${subjectId}_${topicId}`,
+                name: topicName,
+                children: [],
+                videos: [],
+                pdfs: [],
+                tests: [],
+                total_items: Number(top?.total_items || top?.class_count || 0)
+              };
+            })
+            .filter(Boolean);
+
+          return {
+            id: `sub_${subjectId}`,
+            name: subjectName,
+            children: topicNodes,
+            videos: [],
+            pdfs: [],
+            tests: [],
+            total_items: topicNodes.length
+          };
+        })
+      );
+
+      for (const node of resolvedChunk) {
+        if (node) subjectNodes.push(node);
+      }
+    }
+
+    builtTree = subjectNodes;
+  }
+
+  const existingVideoIds = collectVideoIdsFromTree(builtTree);
+  const supplementRaw = [...liveSupplement.liveItems, ...liveSupplement.prevLiveItems];
+  if (supplementRaw.length > 0) {
+    registerAppxItemsToMedia(supplementRaw, courseId, '', '', streamCollector);
+    const unplaced = supplementRaw.filter((it: any) => {
+      const vid = String(it?.id || '').trim();
+      return vid && !existingVideoIds.has(vid);
+    });
+    if (unplaced.length > 0) {
+      const extraMedia = registerAppxItemsToMedia(unplaced, courseId, '', '', streamCollector);
+      if (extraMedia.videos.length > 0 || extraMedia.pdfs.length > 0) {
+        builtTree.push({
+          id: `parmar_live_${courseId}`,
+          name: 'Live & Recorded Sessions',
+          children: [],
+          videos: extraMedia.videos,
+          pdfs: extraMedia.pdfs,
+          tests: [],
+          total_items: extraMedia.videos.length + extraMedia.pdfs.length
+        });
+      }
+    }
+  }
+
+  return { tree: builtTree, tests, hasLazyFolders };
+}
+
+function treeHasUnloadedFolders(nodes: any[]): boolean {
+  for (const node of nodes || []) {
+    if (!node || typeof node !== 'object') continue;
+    const isTopicOrFolder = String(node.id || '').startsWith('top_') || String(node.id || '').startsWith('fld_');
+    const emptySelf =
+      (node.children?.length || 0) === 0 &&
+      (node.videos?.length || 0) === 0 &&
+      (node.pdfs?.length || 0) === 0;
+    if (isTopicOrFolder && emptySelf) return true;
+    if (Array.isArray(node.children) && node.children.length > 0 && treeHasUnloadedFolders(node.children)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const activeCourseSyncs = new Map<string, Promise<any>>();
+
+function scheduleBackgroundCourseSync(courseSeed: NormalizedCourse, token: string, userId: string): void {
+  const key = `${userId}:${courseSeed.id}`;
+  if (activeCourseSyncs.has(key)) return;
+  const p = syncSingleCourseFull(courseSeed, token, userId)
+    .then((res) => {
+      courseDetailCache.delete(`${courseSeed.id}:user_${userId}`);
+      courseDetailCache.delete(`${courseSeed.id}:public`);
+      return res;
+    })
+    .catch(() => null)
+    .finally(() => {
+      activeCourseSyncs.delete(key);
+    });
+  activeCourseSyncs.set(key, p);
+}
+
+async function fetchAndRegisterEnrolledCourses(
+  token: string,
+  userId: string
+): Promise<{ enrolledCourses: NormalizedCourse[]; enrolledIds: string[] }> {
+  if (!token || !userId) return { enrolledCourses: [], enrolledIds: [] };
+  const authHeaders = buildAppxAuthHeaders(token, userId);
+  const [myCourseV2, myCourseWeb] = await Promise.all([
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(userId)}`,
+      { headers: authHeaders },
+      9000
+    ),
+    fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/mycourseweb?userid=${encodeURIComponent(userId)}`,
+      { headers: authHeaders },
+      9000
+    )
+  ]);
+
+  const enrolledMap = new Map<string, NormalizedCourse>();
+  const ingest = (payload: any) => {
+    const list = Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    for (const raw of list) {
+      const courseObj = raw?.course || raw;
+      const norm = normalizeParmarCourse(courseObj, { enrolled: true, unlockedForAll: true });
+      if (!norm) continue;
+      const existing = enrolledMap.get(norm.id);
+      enrolledMap.set(norm.id, existing ? mergeCourseRecords(existing, norm) : norm);
+    }
+  };
+  ingest(myCourseV2);
+  ingest(myCourseWeb);
+
+  const enrolledCourses = Array.from(enrolledMap.values());
+  let touched = false;
+  for (const c of enrolledCourses) {
+    const existing = syncedDb.batches[c.id];
+    const mergedCourse = existing
+      ? mergeCourseRecords(existing.course, { ...c, enrolled: true, unlockedForAll: true })
+      : { ...c, enrolled: true, unlockedForAll: true };
+    syncedDb.batches[c.id] = {
+      course: mergedCourse,
+      tree: existing?.tree || [],
+      videoStreams: existing?.videoStreams || {},
+      syncedAt: existing?.syncedAt || Date.now()
+    };
+    touched = true;
+  }
+  if (touched) {
+    saveSyncedDb();
+  }
+
+  return {
+    enrolledCourses,
+    enrolledIds: enrolledCourses.map((c) => c.id)
+  };
+}
+
+function getStableDeviceId(identifier: string, clientDeviceId?: unknown): string {
+  const raw = typeof clientDeviceId === 'string' ? clientDeviceId.trim() : '';
+  if (/^[a-zA-Z0-9_-]{8,64}$/.test(raw)) {
+    return raw;
+  }
+  const cleanId = identifier.trim().toLowerCase();
+  return `l2r_${crypto.createHash('sha256').update(`parmar:${cleanId}`).digest('hex').slice(0, 16)}`;
+}
+
 async function syncSingleCourseFull(
   courseSeed: NormalizedCourse,
   token: string,
@@ -2126,6 +2753,11 @@ async function syncSingleCourseFull(
     : { ...courseSeed, enrolled: true, synced: true, unlockedForAll: true };
 
   upsertSyncedBatch(finalCourse, fullTree, streamCollector);
+  if (syncedDb.batches[courseId]) {
+    await saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+  }
+  courseDetailCache.delete(`${courseId}:user_${userId}`);
+  courseDetailCache.delete(`${courseId}:public`);
   return syncedDb.batches[courseId]?.course || finalCourse;
 }
 
@@ -2199,6 +2831,7 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
     for (const c of targets) {
       const r = await syncSingleCourseFull(c, token, userId).catch(() => null);
       if (r?.id) syncedIds.push(r.id);
+      await new Promise((resolve) => setTimeout(resolve, 350));
     }
 
     return {
@@ -2230,8 +2863,27 @@ async function handleCourseDetail(
     return { statusCode: 200, data: cached.data };
   }
 
-  const storedBatch = syncedDb.batches[courseId] || null;
-  if (!(token && userId) && !forceRefresh && storedBatch && Array.isArray(storedBatch.tree) && storedBatch.tree.length > 0 && storedBatch.course?.synced) {
+  let storedBatch = syncedDb.batches[courseId] || null;
+  if (!storedBatch) {
+    const cloudBatch = await loadSingleCloudBatch(courseId).catch(() => null);
+    if (cloudBatch) {
+      syncedDb.batches[courseId] = {
+        ...cloudBatch,
+        tree: reconcileTreeWithStoredStreams(cloudBatch.tree, cloudBatch.videoStreams, courseId)
+      };
+      storedBatch = syncedDb.batches[courseId];
+      saveSyncedDb();
+    }
+  }
+
+  if (
+    !forceRefresh &&
+    storedBatch &&
+    Array.isArray(storedBatch.tree) &&
+    storedBatch.tree.length > 0 &&
+    storedBatch.course?.synced &&
+    !treeHasUnloadedFolders(storedBatch.tree)
+  ) {
     if (storedBatch.videoStreams) {
       for (const [assetKey, sEntry] of Object.entries(storedBatch.videoStreams)) {
         if (!videoStreamCache.has(assetKey)) {
@@ -2267,6 +2919,10 @@ async function handleCourseDetail(
       data: payload,
       expiresAt: Date.now() + 3 * 60 * 1000
     });
+    // Quietly keep cached batch fresh if signed in and last sync was over 6 hours ago
+    if (token && userId && Date.now() - (storedBatch.syncedAt || 0) > 6 * 60 * 60 * 1000) {
+      scheduleBackgroundCourseSync(courseObj, token, userId);
+    }
     return { statusCode: 200, data: payload };
   }
 
@@ -2289,7 +2945,7 @@ async function handleCourseDetail(
       { headers: requestHeaders },
       9000
     ),
-    buildFolderContentsTree(courseId, requestHeaders, streamCollector, '-1', 0).catch(() => ({
+    buildFolderContentsTree(courseId, requestHeaders, streamCollector, '-1', 0, new Set(), 0).catch(() => ({
       children: [],
       videos: [],
       pdfs: []
@@ -2308,7 +2964,7 @@ async function handleCourseDetail(
   let extraTests: any[] = [];
 
   if (token && userId) {
-    const authCurriculum = await buildAuthenticatedTree(courseId, token, userId, streamCollector);
+    const authCurriculum = await buildAuthenticatedShallowTree(courseId, token, userId, streamCollector);
     liveTree = authCurriculum.tree;
     extraTests = authCurriculum.tests;
   }
@@ -2373,6 +3029,7 @@ async function handleCourseDetail(
     return { statusCode: 404, data: { error: 'Parmar Academy course not found' } };
   }
 
+  const isShallowPending = treeHasUnloadedFolders(mergedTree);
   const stats = computeTreeStats(mergedTree);
   const courseObj: NormalizedCourse = {
     ...(normalizedCourse || { id: courseId, name: 'Parmar Academy Batch' }),
@@ -2381,13 +3038,18 @@ async function handleCourseDetail(
     total_videos: Math.max(normalizedCourse?.total_videos || 0, stats.videos),
     total_pdfs: Math.max(normalizedCourse?.total_pdfs || 0, stats.pdfs),
     total_tests: Math.max(normalizedCourse?.total_tests || 0, stats.tests + extraTests.length),
-    synced: Boolean(normalizedCourse?.synced || storedBatch || (token && liveTree.length > 0)),
+    synced: Boolean(normalizedCourse?.synced || (!isShallowPending && (storedBatch?.course?.synced || (token && liveTree.length > 0)))),
     unlockedForAll: Boolean(normalizedCourse?.unlockedForAll || storedBatch?.tree.length || (token && liveTree.length > 0))
   };
 
   // Persist newly extracted authenticated or public content permanently into syncedDb
   if ((token && userId && liveTree.length > 0) || Object.keys(streamCollector).length > 0) {
     upsertSyncedBatch(courseObj, mergedTree, streamCollector);
+  }
+
+  // Gently populate unloaded nested folders in background without blocking batch open
+  if (token && userId && isShallowPending) {
+    scheduleBackgroundCourseSync(courseObj, token, userId);
   }
 
   const hydratedTree = attachStreamHintsToTree(mergedTree, courseId, streamCollector);
@@ -2502,16 +3164,28 @@ async function handleFolderContents(
     return { statusCode: 400, data: { error: 'Invalid course or folder ID format' } };
   }
 
-  const storedBatch = syncedDb.batches[courseId] || null;
+  let storedBatch = syncedDb.batches[courseId] || null;
+  if (!storedBatch) {
+    const cloudBatch = await loadSingleCloudBatch(courseId).catch(() => null);
+    if (cloudBatch) {
+      syncedDb.batches[courseId] = {
+        ...cloudBatch,
+        tree: reconcileTreeWithStoredStreams(cloudBatch.tree, cloudBatch.videoStreams, courseId)
+      };
+      storedBatch = syncedDb.batches[courseId];
+      saveSyncedDb();
+    }
+  }
+
   const storedNode = storedBatch?.tree ? findTreeNodeById(storedBatch.tree, folderId) : null;
   const requestHeaders = buildAppxAuthHeaders(token, userId);
   const streamCollector: Record<string, StoredVideoStream> = {};
 
   if (
-    !(token && userId) &&
     !forceRefresh &&
     storedNode &&
-    ((storedNode.videos?.length || 0) + (storedNode.pdfs?.length || 0) + (storedNode.children?.length || 0) > 0)
+    ((storedNode.videos?.length || 0) + (storedNode.pdfs?.length || 0) + (storedNode.children?.length || 0) > 0) &&
+    !treeHasUnloadedFolders([storedNode])
   ) {
     const mergedStreamMap = storedBatch?.videoStreams || {};
     const reconciled = reconcileTreeWithStoredStreams([storedNode], mergedStreamMap, courseId)[0];
@@ -2566,12 +3240,10 @@ async function handleFolderContents(
       ]);
 
       if (topics.length > 0 && token && userId) {
-        const topicNodes: any[] = [];
-        const TOP_CONCURRENCY = 4;
-        for (let i = 0; i < topics.length; i += TOP_CONCURRENCY) {
-          const batch = topics.slice(i, i + TOP_CONCURRENCY);
+        let topicNodes: any[] = [];
+        if (topics.length <= 4) {
           const resolved = await Promise.all(
-            batch.map(async (top: any) => {
+            topics.map(async (top: any) => {
               const topicId = String(top?.topicid ?? top?.id ?? '').trim();
               const topicName = String(top?.topic_name || top?.title || 'Chapter').trim();
               if (!topicId) return null;
@@ -2588,9 +3260,24 @@ async function handleFolderContents(
               };
             })
           );
-          for (const n of resolved) {
-            if (n) topicNodes.push(n);
-          }
+          topicNodes = resolved.filter(Boolean);
+        } else {
+          topicNodes = topics
+            .map((top: any) => {
+              const topicId = String(top?.topicid ?? top?.id ?? '').trim();
+              const topicName = String(top?.topic_name || top?.title || 'Chapter').trim();
+              if (!topicId) return null;
+              return {
+                id: `top_${subjectId}_${topicId}`,
+                name: topicName,
+                children: [],
+                videos: [],
+                pdfs: [],
+                tests: [],
+                total_items: Number(top?.total_items || top?.class_count || 0)
+              };
+            })
+            .filter(Boolean);
         }
         liveNode = {
           id: folderId,
@@ -2653,7 +3340,9 @@ async function handleFolderContents(
         requestHeaders,
         streamCollector,
         rawParentId,
-        0
+        0,
+        new Set(),
+        1
       ).catch(() => ({ children: [], videos: [], pdfs: [] }));
       liveNode = {
         id: folderId,
@@ -2675,7 +3364,15 @@ async function handleFolderContents(
     const builtFree = buildPublicTreeFromItems(freeItems, null, courseId, streamCollector);
     liveNode = builtFree.find((n) => n.id === folderId) || null;
   } else if (folderId === `parmar_folder_${courseId}` || folderId === `parmar_public_folder_${courseId}`) {
-    const folderTree = await buildFolderContentsTree(courseId, requestHeaders, streamCollector, '-1', 0).catch(() => ({
+    const folderTree = await buildFolderContentsTree(
+      courseId,
+      requestHeaders,
+      streamCollector,
+      '-1',
+      0,
+      new Set(),
+      1
+    ).catch(() => ({
       children: [],
       videos: [],
       pdfs: []
@@ -3379,6 +4076,7 @@ app.post('/api/auth/account', async (req, res) => {
     upstreamToken: envToken,
     upstreamUserId: envUserId || resolvedUserId
   });
+  await persistSessionToCloud(session);
 
   if (envToken && (envUserId || resolvedUserId)) {
     syncUserBatchesToStore(envToken, envUserId || resolvedUserId).catch(() => {});
@@ -3430,7 +4128,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
   }
 });
 
-// 2. Auth: Verify Parmar Academy OTP & issue automatic server session + trigger background batch sync
+// 2. Auth: Verify Parmar Academy OTP & immediately unlock ALL enrolled batches + trigger background pre-cache
 app.post('/api/auth/verify-otp', async (req, res) => {
   if (!verifyMutationOrigin(req)) {
     return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
@@ -3443,9 +4141,11 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Valid 10-digit mobile number and OTP code are required.' });
   }
 
+  const deviceId = getStableDeviceId(mobile, req.body?.deviceId);
+
   try {
     const upstream = await fetch(
-      `${PARMAR_API_BASE}/get/otpverify?useremail=${encodeURIComponent(mobile)}&otp=${encodeURIComponent(code)}`,
+      `${PARMAR_API_BASE}/get/otpverify?useremail=${encodeURIComponent(mobile)}&otp=${encodeURIComponent(code)}&device_id=${encodeURIComponent(deviceId)}&mydeviceid=&mydeviceid2=`,
       {
         method: 'GET',
         headers: APPX_BASE_HEADERS,
@@ -3454,9 +4154,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     );
     const json: any = await upstream.json().catch(() => ({}));
     const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
-    const upstreamToken = String(
-      data?.token || data?.jwt || data?.access_token || json?.token || ''
-    ).trim();
+    const { upstreamToken, refreshToken, tokenExpiresAt } = extractUpstreamTokensFromPayload(json);
     const resolvedUserId = String(
       data?.userid ??
         data?.user_id ??
@@ -3467,21 +4165,51 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     ).trim();
 
     if (upstream.ok && (Number(json?.status) === 200 || json?.success === true) && upstreamToken) {
+      const existingCloudAcc = await getCloudAccountByUserId(resolvedUserId).catch(() => null);
+      const linkedUsername = existingCloudAcc?.username;
+
       const userProfile: SessionUserProfile = {
         userid: resolvedUserId,
         phone: String(data?.phone || mobile),
         email: String(data?.email || ''),
         name: String(data?.name || data?.username || `Student (${mobile.slice(-4)})`),
-        accountType: 'parmar'
+        accountType: 'parmar',
+        ...(linkedUsername ? { username: linkedUsername } : {})
       };
+
+      await hydrateSyncedDbFromCloud().catch(() => {});
+
+      const { enrolledIds } = await fetchAndRegisterEnrolledCourses(upstreamToken, resolvedUserId).catch(() => ({
+        enrolledCourses: [],
+        enrolledIds: []
+      }));
+
+      await saveCloudAccountTokens({
+        upstreamUserId: resolvedUserId,
+        upstreamToken,
+        refreshToken,
+        tokenExpiresAt,
+        deviceId,
+        identifier: mobile,
+        ...(linkedUsername ? { username: linkedUsername, usernameKey: linkedUsername.toLowerCase() } : {}),
+        enrolledBatchIds: enrolledIds,
+        user: userProfile,
+        updatedAt: Date.now()
+      }).catch(() => false);
 
       const session = issueServerSession({
         userId: resolvedUserId,
         user: userProfile,
         upstreamToken,
+        refreshToken,
+        tokenExpiresAt,
+        deviceId,
+        username: linkedUsername,
         upstreamUserId: resolvedUserId
       });
+      await persistSessionToCloud(session);
 
+      const courses = await getAllMergedCourses(upstreamToken, resolvedUserId).catch(() => []);
       syncUserBatchesToStore(upstreamToken, resolvedUserId).catch(() => {});
       setSessionCookie(req, res, session.sessionToken);
 
@@ -3489,7 +4217,11 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         success: true,
         token: session.sessionToken,
         userId: session.userId,
-        user: session.user
+        user: session.user,
+        pinConfigured: Boolean(linkedUsername),
+        enrolledCount: enrolledIds.length,
+        enrolledBatchIds: enrolledIds,
+        courses
       });
     }
 
@@ -3505,7 +4237,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
   }
 });
 
-// 3. Auth: Parmar Academy Email/Mobile + Password Login & issue automatic server session + trigger batch sync
+// 3. Auth: Parmar Academy Email/Mobile + Password Login & immediately unlock ALL enrolled batches + trigger background pre-cache
 app.post('/api/auth/login', async (req, res) => {
   if (!verifyMutationOrigin(req)) {
     return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
@@ -3520,10 +4252,13 @@ app.post('/api/auth/login', async (req, res) => {
     });
   }
 
+  const deviceId = getStableDeviceId(identifier, req.body?.deviceId);
+
   try {
     const body = new URLSearchParams({
       email: identifier,
       password,
+      device_id: deviceId,
       extra_details: '1'
     }).toString();
 
@@ -3539,9 +4274,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     const json: any = await upstream.json().catch(() => ({}));
     const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
-    const upstreamToken = String(
-      data?.token || data?.jwt || data?.access_token || json?.token || ''
-    ).trim();
+    const { upstreamToken, refreshToken, tokenExpiresAt } = extractUpstreamTokensFromPayload(json);
     const resolvedUserId = String(
       data?.userid ??
         data?.user_id ??
@@ -3552,22 +4285,52 @@ app.post('/api/auth/login', async (req, res) => {
     ).trim();
 
     if (upstream.ok && (Number(json?.status) === 200 || json?.success === true) && upstreamToken) {
+      const existingCloudAcc = await getCloudAccountByUserId(resolvedUserId).catch(() => null);
+      const linkedUsername = existingCloudAcc?.username;
+
       const phone = String(data?.phone || (/^\d{10}$/.test(identifier) ? identifier : '')).trim();
       const userProfile: SessionUserProfile = {
         userid: resolvedUserId,
         phone: phone || (/^\d{10}$/.test(identifier) ? identifier : ''),
         email: String(data?.email || (identifier.includes('@') ? identifier : '')),
         name: String(data?.name || data?.username || identifier),
-        accountType: 'parmar'
+        accountType: 'parmar',
+        ...(linkedUsername ? { username: linkedUsername } : {})
       };
+
+      await hydrateSyncedDbFromCloud().catch(() => {});
+
+      const { enrolledIds } = await fetchAndRegisterEnrolledCourses(upstreamToken, resolvedUserId).catch(() => ({
+        enrolledCourses: [],
+        enrolledIds: []
+      }));
+
+      await saveCloudAccountTokens({
+        upstreamUserId: resolvedUserId,
+        upstreamToken,
+        refreshToken,
+        tokenExpiresAt,
+        deviceId,
+        identifier,
+        ...(linkedUsername ? { username: linkedUsername, usernameKey: linkedUsername.toLowerCase() } : {}),
+        enrolledBatchIds: enrolledIds,
+        user: userProfile,
+        updatedAt: Date.now()
+      }).catch(() => false);
 
       const session = issueServerSession({
         userId: resolvedUserId,
         user: userProfile,
         upstreamToken,
+        refreshToken,
+        tokenExpiresAt,
+        deviceId,
+        username: linkedUsername,
         upstreamUserId: resolvedUserId
       });
+      await persistSessionToCloud(session);
 
+      const courses = await getAllMergedCourses(upstreamToken, resolvedUserId).catch(() => []);
       syncUserBatchesToStore(upstreamToken, resolvedUserId).catch(() => {});
       setSessionCookie(req, res, session.sessionToken);
 
@@ -3575,7 +4338,11 @@ app.post('/api/auth/login', async (req, res) => {
         success: true,
         token: session.sessionToken,
         userId: session.userId,
-        user: session.user
+        user: session.user,
+        pinConfigured: Boolean(linkedUsername),
+        enrolledCount: enrolledIds.length,
+        enrolledBatchIds: enrolledIds,
+        courses
       });
     }
 
@@ -3591,9 +4358,213 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// 4. Auth: Validate & restore active session or auto-issue automatic student session on initial visit
+// 3b. Auth: Save or Update Username + PIN mapped to saved cloud tokens (no OTP needed on future deploys)
+app.post('/api/auth/pin-setup', async (req, res) => {
+  if (!verifyMutationOrigin(req)) {
+    return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
+  }
+
+  const { appSession, token, userId } = await resolveAuthContext(req);
+  if (!appSession || !token || !userId || appSession.user.accountType !== 'parmar') {
+    return res.status(401).json({
+      success: false,
+      error: 'Please sign in via OTP or Password first before setting up a Quick PIN login.'
+    });
+  }
+
+  const norm = normalizePinUsername(req.body?.username);
+  if (!norm) {
+    return res.status(400).json({
+      success: false,
+      error: 'Username must be 2–40 characters using letters, numbers, "_", ".", or "-".'
+    });
+  }
+  const pinRaw = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  if (!isValidPinInput(pinRaw)) {
+    return res.status(400).json({
+      success: false,
+      error: 'PIN must be 4–16 characters without spaces.'
+    });
+  }
+
+  try {
+    const existingPin = await getCloudPinAccount(norm.usernameKey);
+    if (existingPin && existingPin.upstreamUserId !== userId) {
+      return res.status(409).json({
+        success: false,
+        error: 'This username is already linked to another account. Please pick a different username.'
+      });
+    }
+
+    const cloudAcc = await getCloudAccountByUserId(userId).catch(() => null);
+    const updatedUser: SessionUserProfile = {
+      ...appSession.user,
+      username: norm.username
+    };
+
+    const ok = await saveCloudPinAccount({
+      username: norm.username,
+      usernameKey: norm.usernameKey,
+      pin: pinRaw,
+      upstreamUserId: userId,
+      upstreamToken: token,
+      refreshToken: appSession.refreshToken || cloudAcc?.refreshToken || '',
+      tokenExpiresAt:
+        appSession.tokenExpiresAt ||
+        cloudAcc?.tokenExpiresAt ||
+        extractJwtExpiryMs(token) ||
+        Date.now() + 90 * 24 * 60 * 60 * 1000,
+      deviceId: appSession.deviceId || cloudAcc?.deviceId,
+      user: updatedUser,
+      createdAt: existingPin?.createdAt || Date.now(),
+      updatedAt: Date.now()
+    });
+
+    if (!ok) {
+      return res.status(502).json({
+        success: false,
+        error: 'Could not save PIN login to cloud storage right now. Please retry.'
+      });
+    }
+
+    appSession.username = norm.username;
+    appSession.user = updatedUser;
+    sessionStore.set(appSession.sessionId, appSession);
+    await persistSessionToCloud(appSession);
+
+    return res.json({
+      success: true,
+      username: norm.username,
+      user: updatedUser
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to save Quick PIN login.'
+    });
+  }
+});
+
+// 3c. Auth: Simple App-Level Login (Username + PIN) mapped to cloud tokens & cached batches (no OTP required)
+app.post('/api/auth/pin-login', async (req, res) => {
+  if (!verifyMutationOrigin(req)) {
+    return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
+  }
+
+  const norm = normalizePinUsername(req.body?.username);
+  const pinRaw = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  if (!norm || !isValidPinInput(pinRaw)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please enter a valid username and 4–16 character PIN.'
+    });
+  }
+
+  try {
+    const pinRecord = await getCloudPinAccount(norm.usernameKey);
+    if (!pinRecord || !verifyPinConstantTime(pinRecord.pin, pinRaw)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid username or PIN.'
+      });
+    }
+
+    const cloudAcc = await getCloudAccountByUserId(pinRecord.upstreamUserId).catch(() => null);
+    const effectiveToken = cloudAcc?.upstreamToken || pinRecord.upstreamToken;
+    const effectiveRefreshToken = cloudAcc?.refreshToken || pinRecord.refreshToken || '';
+    const effectiveUserId = pinRecord.upstreamUserId;
+    const effectiveExpiry =
+      extractJwtExpiryMs(effectiveToken) ||
+      cloudAcc?.tokenExpiresAt ||
+      pinRecord.tokenExpiresAt ||
+      Date.now() + 90 * 24 * 60 * 60 * 1000;
+
+    // Immediately hydrate all cached batches & streams from cloud storage
+    await hydrateSyncedDbFromCloud().catch(() => {});
+
+    const userProfile: SessionUserProfile = {
+      ...(cloudAcc?.user || pinRecord.user),
+      userid: effectiveUserId,
+      accountType: 'parmar',
+      username: pinRecord.username
+    };
+
+    const session = issueServerSession({
+      userId: effectiveUserId,
+      user: userProfile,
+      upstreamToken: effectiveToken,
+      refreshToken: effectiveRefreshToken,
+      tokenExpiresAt: effectiveExpiry,
+      deviceId: cloudAcc?.deviceId || pinRecord.deviceId,
+      username: pinRecord.username,
+      upstreamUserId: effectiveUserId
+    });
+
+    // Proactively auto-refresh upstream token if nearing expiry
+    await ensureFreshUpstreamToken(session).catch(() => false);
+    await persistSessionToCloud(session);
+
+    const activeToken = session.upstreamToken || effectiveToken;
+
+    // Mark previously enrolled batches immediately from cloud record, plus verify live if fast
+    const cachedEnrolledIds = Array.isArray(cloudAcc?.enrolledBatchIds)
+      ? cloudAcc.enrolledBatchIds
+      : [];
+    for (const cid of cachedEnrolledIds) {
+      if (syncedDb.batches[cid]) {
+        syncedDb.batches[cid].course.enrolled = true;
+        syncedDb.batches[cid].course.unlockedForAll = true;
+      }
+    }
+
+    const { enrolledIds: liveEnrolledIds } = activeToken
+      ? await Promise.race([
+          fetchAndRegisterEnrolledCourses(activeToken, effectiveUserId).catch(() => ({
+            enrolledCourses: [],
+            enrolledIds: []
+          })),
+          new Promise<{ enrolledCourses: NormalizedCourse[]; enrolledIds: string[] }>((resolve) =>
+            setTimeout(() => resolve({ enrolledCourses: [], enrolledIds: cachedEnrolledIds }), 2500)
+          )
+        ])
+      : { enrolledIds: cachedEnrolledIds };
+
+    const mergedEnrolledIds = Array.from(new Set([...cachedEnrolledIds, ...liveEnrolledIds]));
+    const courses = await getAllMergedCourses(activeToken || null, effectiveUserId).catch(() => []);
+
+    // Only crawl upstream batches that are NOT already deeply cached in Firestore/cloud
+    const hasMissingSync = mergedEnrolledIds.some((cid) => {
+      const b = syncedDb.batches[cid];
+      return !b || !b.course?.synced || treeHasUnloadedFolders(b.tree || []);
+    });
+    if (activeToken && (hasMissingSync || mergedEnrolledIds.length === 0)) {
+      syncUserBatchesToStore(activeToken, effectiveUserId).catch(() => {});
+    }
+
+    setSessionCookie(req, res, session.sessionToken);
+    return res.json({
+      success: true,
+      token: session.sessionToken,
+      userId: session.userId,
+      user: session.user,
+      pinConfigured: true,
+      hydratedFromCloud: true,
+      enrolledCount: mergedEnrolledIds.length,
+      enrolledBatchIds: mergedEnrolledIds,
+      courses
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      success: false,
+      error: err?.message || 'Unable to sign in with PIN right now.'
+    });
+  }
+});
+
+// 4. Auth: Validate & restore active 1-year cloud session (with auto-refresh) or auto-issue guest student session
 app.get('/api/auth/session', async (req, res) => {
-  const { token, userId, appSession } = extractAuthContext(req);
+  await hydrateSyncedDbFromCloud().catch(() => {});
+  const { token, userId, appSession } = await resolveAuthContext(req);
   if (!appSession && !token) {
     const envToken = process.env.PARMAR_TOKEN?.trim() || null;
     const envUserId = process.env.PARMAR_USER_ID?.trim() || null;
@@ -3611,6 +4582,7 @@ app.get('/api/auth/session', async (req, res) => {
       upstreamToken: envToken,
       upstreamUserId: envUserId || guestId
     });
+    await persistSessionToCloud(guestSession);
     setSessionCookie(req, res, guestSession.sessionToken);
     return res.json({
       authenticated: true,
@@ -3625,17 +4597,10 @@ app.get('/api/auth/session', async (req, res) => {
 
   if (appSession) {
     if (appSession.upstreamToken && isJwtExpired(appSession.upstreamToken)) {
-      sessionStore.delete(appSession.sessionId);
-      clearSessionCookie(req, res);
-      return res.status(401).json({
-        authenticated: false,
-        valid: false,
-        expired: true,
-        error: 'Parmar session token has expired.'
-      });
+      await ensureFreshUpstreamToken(appSession, true).catch(() => false);
     }
 
-    if (appSession.upstreamToken && appSession.upstreamUserId) {
+    if (appSession.upstreamToken && appSession.upstreamUserId && !isJwtExpired(appSession.upstreamToken)) {
       try {
         const upstream = await fetch(
           `${PARMAR_API_BASE}/get/mycoursev2?userid=${encodeURIComponent(appSession.upstreamUserId)}`,
@@ -3648,24 +4613,19 @@ app.get('/api/auth/session', async (req, res) => {
 
         const payload: any = await upstream.json().catch(() => null);
         if (upstream.status === 401 || Number(payload?.status) === 401) {
-          sessionStore.delete(appSession.sessionId);
-          clearSessionCookie(req, res);
-          return res.status(401).json({
-            authenticated: false,
-            valid: false,
-            expired: true,
-            error: 'Session expired or invalid.'
-          });
+          await ensureFreshUpstreamToken(appSession, true).catch(() => false);
         }
       } catch {
-        // Keep active server session when upstream check is temporarily unreachable
+        // Keep active 1-year cloud session when upstream check is temporarily unreachable
       }
     }
 
+    setSessionCookie(req, res, appSession.sessionToken);
     return res.json({
       authenticated: true,
       valid: true,
       expired: false,
+      pinConfigured: Boolean(appSession.username || appSession.user.username),
       token: appSession.sessionToken,
       userId: appSession.userId,
       user: appSession.user
@@ -3689,14 +4649,15 @@ app.get('/api/auth/session', async (req, res) => {
   });
 });
 
-// 4b. Auth: Logout and clear server session + HttpOnly cookie
-app.post('/api/auth/logout', (req, res) => {
+// 4b. Auth: Logout and clear server session + cloud session + HttpOnly cookie
+app.post('/api/auth/logout', async (req, res) => {
   if (!verifyMutationOrigin(req)) {
     return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
   }
-  const { appSession } = extractAuthContext(req);
+  const { appSession } = await resolveAuthContext(req);
   if (appSession) {
     sessionStore.delete(appSession.sessionId);
+    await deleteCloudSession(appSession.sessionId).catch(() => false);
   }
   clearSessionCookie(req, res);
   return res.json({ success: true });
@@ -3708,7 +4669,7 @@ app.post('/api/sync-batches', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
   }
 
-  const { token, userId, appSession } = extractAuthContext(req);
+  const { token, userId, appSession } = await resolveAuthContext(req);
   if (!appSession && (!token || !userId)) {
     return res.status(401).json({
       success: false,
@@ -3717,6 +4678,7 @@ app.post('/api/sync-batches', async (req, res) => {
   }
 
   try {
+    await hydrateSyncedDbFromCloud().catch(() => {});
     const summary =
       token && userId
         ? await syncUserBatchesToStore(token, userId)
@@ -3742,7 +4704,8 @@ app.post('/api/sync-batches', async (req, res) => {
 // 6. Get all Parmar Academy batches (merged public catalog + permanently stored batches + user enrolled sync)
 app.get('/api/courses', async (req, res) => {
   try {
-    const { token, userId } = extractAuthContext(req);
+    await hydrateSyncedDbFromCloud().catch(() => {});
+    const { token, userId } = await resolveAuthContext(req);
     const courses = await getAllMergedCourses(token, userId);
     return res.json({
       status: 'success',
@@ -3758,7 +4721,7 @@ app.get('/api/courses', async (req, res) => {
 // 7. Get specific Parmar Academy course details & curriculum (serves synced data universally to all users)
 app.get('/api/course/:id', async (req, res) => {
   try {
-    const { token, userId } = extractAuthContext(req);
+    const { token, userId } = await resolveAuthContext(req);
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const result = await handleCourseDetail(req.params.id, token, userId, forceRefresh);
     return res.status(result.statusCode).json(result.data);
@@ -3770,7 +4733,7 @@ app.get('/api/course/:id', async (req, res) => {
 // 7b. Dynamically fetch any folder's subfolders, lectures, PDFs & video stream URLs using active session
 app.get('/api/course/:id/folder/:folderId', async (req, res) => {
   try {
-    const { token, userId } = extractAuthContext(req);
+    const { token, userId } = await resolveAuthContext(req);
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const result = await handleFolderContents(req.params.id, req.params.folderId, token, userId, forceRefresh);
     return res.status(result.statusCode).json(result.data);
@@ -3788,7 +4751,7 @@ app.get('/api/video', async (req, res) => {
     return res.status(400).json({ status: 'error', error: 'asset query param is required' });
   }
 
-  const { token, userId, appSession } = extractAuthContext(req);
+  const { token, userId, appSession } = await resolveAuthContext(req);
   const resolved = await resolveVideoStream(assetId, title, token, userId, forceRefresh, Boolean(appSession));
   return res.status(resolved.statusCode).json(resolved.payload);
 });
@@ -3796,7 +4759,8 @@ app.get('/api/video', async (req, res) => {
 // 8b. Live & Upcoming Classes across Parmar Academy batches
 app.get('/api/live-classes', async (req, res) => {
   try {
-    const { token, userId } = extractAuthContext(req);
+    await hydrateSyncedDbFromCloud().catch(() => {});
+    const { token, userId } = await resolveAuthContext(req);
     if (!token && liveClassesCache.value && Date.now() < liveClassesCache.value.expiresAt) {
       return res.json(liveClassesCache.value.data);
     }
@@ -4176,6 +5140,7 @@ async function startServer() {
     });
   }
 
+  hydrateSyncedDbFromCloud().catch(() => {});
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`L2R STUDY Parmar Academy Server running on http://0.0.0.0:${PORT}`);
   });

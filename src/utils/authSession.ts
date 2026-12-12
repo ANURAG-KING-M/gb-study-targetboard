@@ -4,6 +4,7 @@ export interface AuthUser {
   email?: string;
   name: string;
   accountType?: 'parmar' | 'account';
+  username?: string;
 }
 
 export interface StoredAuthSession {
@@ -88,7 +89,8 @@ export function saveStoredAuthSession(token: string, user: AuthUser): StoredAuth
       name:
         String(user.name || '').trim() ||
         (cleanPhone ? `Student (${cleanPhone.slice(-4)})` : cleanEmail || cleanUserId || 'Student'),
-      ...(user.accountType ? { accountType: user.accountType } : {})
+      ...(user.accountType ? { accountType: user.accountType } : {}),
+      ...(user.username ? { username: String(user.username).trim() } : {})
     },
     savedAt: Date.now(),
     ...(expiresAt ? { expiresAt } : {})

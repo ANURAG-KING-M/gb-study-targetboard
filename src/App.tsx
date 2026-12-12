@@ -35,6 +35,21 @@ import { Footer } from './components/Footer';
 import { LiveClassesView, DailyUpdatesView } from './components/LiveUpdatesView';
 
 const SYNCED_CATALOG_SNAPSHOT_KEY = 'l2r_synced_batches_snapshot';
+const DEVICE_ID_STORAGE_KEY = 'l2r_parmar_device_id';
+
+function getBrowserDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+    const arr = new Uint8Array(8);
+    window.crypto.getRandomValues(arr);
+    const created = `l2r_${Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+    localStorage.setItem(DEVICE_ID_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return 'l2r_web_device_01';
+  }
+}
 
 function matchesCategory(course: Course, cat: string): boolean {
   if (cat === 'all') return true;
@@ -103,11 +118,18 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(() => initialSession?.token ?? null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => Boolean(initialSession));
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
-  const [loginMethod, setLoginMethod] = useState<'account' | 'otp' | 'password'>('account');
+  const [loginMethod, setLoginMethod] = useState<'account' | 'otp' | 'password' | 'pin'>('otp');
   const [accountId, setAccountId] = useState<string>('');
   const [phone, setPhone] = useState<string>(() => initialSession?.user.phone ?? '');
   const [identifier, setIdentifier] = useState<string>('');
   const [password, setPassword] = useState<string>('');
+  const [pinUsername, setPinUsername] = useState<string>('');
+  const [pinCode, setPinCode] = useState<string>('');
+  const [setupPinUsername, setSetupPinUsername] = useState<string>(() => initialSession?.user.username ?? '');
+  const [setupPinCode, setSetupPinCode] = useState<string>('');
+  const [pinSetupLoading, setPinSetupLoading] = useState<boolean>(false);
+  const [pinSetupError, setPinSetupError] = useState<string>('');
+  const [pinSetupSuccess, setPinSetupSuccess] = useState<string>('');
   const [otp, setOtp] = useState<string>('');
   const [authStep, setAuthStep] = useState<'phone' | 'otp' | 'success'>(() =>
     initialSession ? 'success' : 'phone'
@@ -122,13 +144,13 @@ export default function App() {
 
   const syncEnrolledBatchesAfterLogin = useCallback(async (token: string, userId?: string) => {
     setSyncingBatches(true);
-    setSyncStatusText('Syncing your Parmar Academy batches, folders, videos & PDFs...');
+    setSyncStatusText('Syncing all purchased batch folders, videos & PDFs in background...');
     try {
       const res = await fetch('/api/sync-batches', {
         method: 'POST',
         credentials: 'include',
         headers: buildAuthHeaders(token, userId),
-        signal: AbortSignal.timeout(90000)
+        signal: AbortSignal.timeout(120000)
       });
       if (res.ok) {
         const data = await res.json().catch(() => null);
@@ -183,7 +205,11 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/send-otp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
         body: JSON.stringify({ mobile: cleanPhone })
       });
       const contentType = res.headers.get('content-type') || '';
@@ -291,7 +317,7 @@ export default function App() {
           'Content-Type': 'application/json',
           'X-Requested-With': 'XMLHttpRequest'
         },
-        body: JSON.stringify({ mobile: cleanPhone, code: cleanOtp })
+        body: JSON.stringify({ mobile: cleanPhone, code: cleanOtp, deviceId: getBrowserDeviceId() })
       });
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
@@ -314,16 +340,29 @@ export default function App() {
           phone: userObj?.phone || cleanPhone,
           ...(userObj?.email ? { email: userObj.email } : {}),
           name: userObj?.name || `Student (${cleanPhone.slice(-4)})`,
-          accountType: 'parmar'
+          accountType: 'parmar',
+          ...(userObj?.username ? { username: String(userObj.username) } : {})
         };
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
         setCurrentUser(user);
+        setSetupPinUsername(user.username || '');
+        setPinSetupSuccess('');
+        setPinSetupError('');
         setPhone(user.phone);
         setAuthStep('success');
-        await syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId);
+        if (Array.isArray(data.courses) && data.courses.length > 0) {
+          setCourses(data.courses);
+          try {
+            localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(data.courses));
+          } catch {}
+        }
+        if (Number(data.enrolledCount || 0) > 0) {
+          setCategory('enrolled');
+        }
         setShowLoginModal(false);
+        syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId).catch(() => {});
       } else {
         setAuthError(data.message || data.error || 'Unexpected response from Parmar Academy authentication server.');
       }
@@ -354,7 +393,11 @@ export default function App() {
           'Content-Type': 'application/json',
           'X-Requested-With': 'XMLHttpRequest'
         },
-        body: JSON.stringify({ identifier: cleanIdentifier, password: cleanPassword })
+        body: JSON.stringify({
+          identifier: cleanIdentifier,
+          password: cleanPassword,
+          deviceId: getBrowserDeviceId()
+        })
       });
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
@@ -377,17 +420,30 @@ export default function App() {
           phone: String(userObj?.phone || ''),
           ...(userObj?.email ? { email: String(userObj.email) } : {}),
           name: String(userObj?.name || cleanIdentifier),
-          accountType: 'parmar'
+          accountType: 'parmar',
+          ...(userObj?.username ? { username: String(userObj.username) } : {})
         };
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
         setCurrentUser(user);
+        setSetupPinUsername(user.username || '');
+        setPinSetupSuccess('');
+        setPinSetupError('');
         setPhone(user.phone);
         setPassword('');
         setAuthStep('success');
-        await syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId);
+        if (Array.isArray(data.courses) && data.courses.length > 0) {
+          setCourses(data.courses);
+          try {
+            localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(data.courses));
+          } catch {}
+        }
+        if (Number(data.enrolledCount || 0) > 0) {
+          setCategory('enrolled');
+        }
         setShowLoginModal(false);
+        syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId).catch(() => {});
       } else {
         setAuthError(data.message || data.error || 'Unexpected response from Parmar Academy authentication server.');
       }
@@ -395,6 +451,134 @@ export default function App() {
       setAuthError('Network error while signing in. Please try again.');
     } finally {
       setAuthLoading(false);
+    }
+  };
+
+  // Handle Username + PIN Quick Login (maps to cloud-saved tokens & cached batches without OTP)
+  const handlePinLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUsername = pinUsername.trim();
+    const cleanPin = pinCode.trim();
+    if (cleanUsername.length < 2 || cleanPin.length < 4) {
+      setAuthError('Please enter your saved username and 4–16 character PIN.');
+      return;
+    }
+
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      const res = await fetch('/api/auth/pin-login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({ username: cleanUsername, pin: cleanPin })
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setAuthError('PIN login service is temporarily unavailable. Please retry in a moment.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setAuthError(data.message || data.error || 'Invalid username or PIN.');
+        return;
+      }
+
+      const resolvedToken = String(data.token || '').trim();
+      const resolvedUserId = String(data.userId || data.user?.userid || '').trim();
+      const userObj = data.user || {};
+
+      if (resolvedToken) {
+        const user: AuthUser = {
+          ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+          phone: String(userObj.phone || ''),
+          ...(userObj.email ? { email: String(userObj.email) } : {}),
+          name: String(userObj.name || cleanUsername),
+          accountType: 'parmar',
+          username: String(userObj.username || cleanUsername)
+        };
+        saveStoredAuthSession(resolvedToken, user);
+        setAuthToken(resolvedToken);
+        setIsAuthenticated(true);
+        setCurrentUser(user);
+        setSetupPinUsername(user.username || cleanUsername);
+        setPhone(user.phone);
+        setPinCode('');
+        setAuthStep('success');
+        if (Array.isArray(data.courses) && data.courses.length > 0) {
+          setCourses(data.courses);
+          try {
+            localStorage.setItem(SYNCED_CATALOG_SNAPSHOT_KEY, JSON.stringify(data.courses));
+          } catch {}
+        }
+        if (Number(data.enrolledCount || 0) > 0) {
+          setCategory('enrolled');
+        }
+        setSyncStatusText(
+          data.hydratedFromCloud
+            ? `Instant login via @${user.username} — cached batches ready.`
+            : 'Session restored from cloud.'
+        );
+        setShowLoginModal(false);
+      } else {
+        setAuthError('Unexpected response while signing in with PIN.');
+      }
+    } catch {
+      setAuthError('Network error while signing in with PIN. Please retry.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  // Save or update Username + PIN inside logged-in Student Profile
+  const handleSavePinSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUsername = setupPinUsername.trim();
+    const cleanPin = setupPinCode.trim();
+    if (cleanUsername.length < 2) {
+      setPinSetupError('Username must be at least 2 characters (letters, numbers, "_", ".", "-").');
+      return;
+    }
+    if (cleanPin.length < 4) {
+      setPinSetupError('PIN must be 4–16 characters without spaces.');
+      return;
+    }
+
+    setPinSetupLoading(true);
+    setPinSetupError('');
+    setPinSetupSuccess('');
+    try {
+      const res = await fetch('/api/auth/pin-setup', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          ...buildAuthHeaders(authToken, currentUser?.userId),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ username: cleanUsername, pin: cleanPin })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setPinSetupError(data?.error || 'Could not save PIN login.');
+        return;
+      }
+
+      const linkedUsername = String(data.username || cleanUsername);
+      if (authToken && currentUser) {
+        const updatedUser: AuthUser = { ...currentUser, username: linkedUsername };
+        saveStoredAuthSession(authToken, updatedUser);
+        setCurrentUser(updatedUser);
+      }
+      setSetupPinUsername(linkedUsername);
+      setSetupPinCode('');
+      setPinSetupSuccess(`Saved! Use @${linkedUsername} + PIN on any deployment without OTP.`);
+    } catch {
+      setPinSetupError('Network error while saving PIN. Please retry.');
+    } finally {
+      setPinSetupLoading(false);
     }
   };
 
@@ -406,6 +590,11 @@ export default function App() {
     setPhone('');
     setOtp('');
     setPassword('');
+    setPinCode('');
+    setSetupPinUsername('');
+    setSetupPinCode('');
+    setPinSetupError('');
+    setPinSetupSuccess('');
     setAuthStep('phone');
     setAuthError('');
     setSyncStatusText('');
@@ -449,12 +638,14 @@ export default function App() {
             phone: String(payload.user?.phone || ''),
             ...(payload.user?.email ? { email: String(payload.user.email) } : {}),
             name: String(payload.user?.name || payload.userId || 'Student'),
-            ...(payload.user?.accountType ? { accountType: payload.user.accountType } : {})
+            ...(payload.user?.accountType ? { accountType: payload.user.accountType } : {}),
+            ...(payload.user?.username ? { username: String(payload.user.username) } : {})
           };
           saveStoredAuthSession(String(payload.token), user);
           setAuthToken(String(payload.token));
           setIsAuthenticated(true);
           setCurrentUser(user);
+          if (user.username) setSetupPinUsername(user.username);
           setPhone(user.phone);
           setAuthStep('success');
         } else if (res.status === 401 && payload?.valid === false) {
@@ -652,8 +843,9 @@ export default function App() {
   const folderLoadSeqRef = useRef<number>(0);
 
   // Open a course dynamically using active session credentials & aborting stale requests
-  const handleOpenCourse = useCallback(async (course: Course, options?: { pushHistory?: boolean }) => {
+  const handleOpenCourse = useCallback(async (course: Course, options?: { pushHistory?: boolean; refresh?: boolean }) => {
     const shouldPushHistory = options?.pushHistory !== false;
+    const refreshSuffix = options?.refresh ? '?refresh=1' : '';
     if (shouldPushHistory && typeof window !== 'undefined') {
       const targetHash = `#course=${encodeURIComponent(course.id)}`;
       if (window.location.hash !== targetHash) {
@@ -675,7 +867,7 @@ export default function App() {
 
     const timeoutId = window.setTimeout(() => {
       controller.abort();
-    }, 15000);
+    }, 25000);
 
     setSelectedCourse(course);
     setCourseDetail(null);
@@ -697,7 +889,7 @@ export default function App() {
     // Fetch live Parmar Academy course details, folders, videos, live streams & PDFs
     try {
       const headers = buildAuthHeaders(authToken, currentUser?.userId);
-      const res = await fetch(`/api/course/${encodeURIComponent(course.id)}`, {
+      const res = await fetch(`/api/course/${encodeURIComponent(course.id)}${refreshSuffix}`, {
         credentials: 'include',
         headers,
         signal: controller.signal
@@ -748,7 +940,7 @@ export default function App() {
 
   // Dynamically fetch selected folder's subfolders, lectures, PDFs, and pre-resolved video streams
   const handleOpenFolder = useCallback(
-    async (node: TreeNode) => {
+    async (node: TreeNode, forceRefresh = false) => {
       const activeCourseId = selectedCourse?.id;
       if (!activeCourseId || !node?.id) return;
 
@@ -761,15 +953,16 @@ export default function App() {
 
       const timeoutId = window.setTimeout(() => {
         controller.abort();
-      }, 15000);
+      }, 25000);
 
       setFolderError('');
       setLoadingFolder(true);
 
       try {
         const headers = buildAuthHeaders(authToken, currentUser?.userId);
+        const refreshSuffix = forceRefresh ? '?refresh=1' : '';
         const res = await fetch(
-          `/api/course/${encodeURIComponent(activeCourseId)}/folder/${encodeURIComponent(node.id)}`,
+          `/api/course/${encodeURIComponent(activeCourseId)}/folder/${encodeURIComponent(node.id)}${refreshSuffix}`,
           {
             credentials: 'include',
             headers,
@@ -1314,10 +1507,77 @@ export default function App() {
                         +91 {currentUser.phone}
                       </p>
                     )}
+                    {currentUser.username && (
+                      <p className="text-xs text-amber-300 mt-0.5 font-mono">
+                        Quick PIN Username: @{currentUser.username}
+                      </p>
+                    )}
                     <p className="text-[11px] text-zinc-400 mt-1.5">
-                      {syncStatusText || 'Session token active and synced with Parmar Academy.'}
+                      {syncStatusText || 'Session token active (1-year cloud session synced).'}
                     </p>
                   </div>
+
+                  {/* Quick PIN Setup / Update for instant cross-domain login without OTP */}
+                  {currentUser.accountType === 'parmar' && (
+                    <form
+                      onSubmit={handleSavePinSetup}
+                      className="text-left p-3.5 rounded-2xl bg-[#0d0d10] border border-white/10 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                          <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                          <span>{currentUser.username ? 'Update Quick PIN Login' : 'Set Quick PIN Login'}</span>
+                        </span>
+                        {currentUser.username && (
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            @{currentUser.username}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-zinc-400 leading-relaxed">
+                        Link a Username &amp; PIN to log in on any future domain or deployment without needing OTP again.
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={setupPinUsername}
+                          onChange={(e) => {
+                            setSetupPinUsername(e.target.value);
+                            if (pinSetupError) setPinSetupError('');
+                            if (pinSetupSuccess) setPinSetupSuccess('');
+                          }}
+                          placeholder="Username"
+                          className="w-full px-3 py-2 rounded-xl bg-black border border-white/15 text-white placeholder-zinc-500 text-xs focus:outline-none focus:border-white/40"
+                        />
+                        <input
+                          type="password"
+                          value={setupPinCode}
+                          onChange={(e) => {
+                            setSetupPinCode(e.target.value);
+                            if (pinSetupError) setPinSetupError('');
+                            if (pinSetupSuccess) setPinSetupSuccess('');
+                          }}
+                          placeholder="PIN (4-16 chars)"
+                          maxLength={16}
+                          className="w-full px-3 py-2 rounded-xl bg-black border border-white/15 text-white placeholder-zinc-500 text-xs font-mono focus:outline-none focus:border-white/40"
+                        />
+                      </div>
+                      {pinSetupError && (
+                        <p className="text-[11px] text-rose-400">{pinSetupError}</p>
+                      )}
+                      {pinSetupSuccess && (
+                        <p className="text-[11px] text-emerald-400">{pinSetupSuccess}</p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={pinSetupLoading || setupPinUsername.trim().length < 2 || setupPinCode.trim().length < 4}
+                        className="w-full py-2 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-semibold text-xs disabled:opacity-45 cursor-pointer transition"
+                      >
+                        {pinSetupLoading ? 'Saving PIN...' : currentUser.username ? 'Update PIN Login' : 'Save Quick PIN'}
+                      </button>
+                    </form>
+                  )}
+
                   <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
                     <button
                       onClick={() => setShowLoginModal(false)}
@@ -1346,29 +1606,15 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {/* Method Toggle: Account ID | Mobile OTP | Password */}
-                  <div className="bg-[#0d0d10] border border-white/10 rounded-xl p-1 grid grid-cols-3 gap-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginMethod('account');
-                        setAuthError('');
-                      }}
-                      className={`min-h-[36px] rounded-lg text-xs font-semibold transition cursor-pointer ${
-                        loginMethod === 'account'
-                          ? 'bg-white text-black'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      Account / ID
-                    </button>
+                  {/* Method Toggle: Mobile OTP | Password | PIN Login | Account / ID */}
+                  <div className="bg-[#0d0d10] border border-white/10 rounded-xl p-1 grid grid-cols-4 gap-1">
                     <button
                       type="button"
                       onClick={() => {
                         setLoginMethod('otp');
                         setAuthError('');
                       }}
-                      className={`min-h-[36px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      className={`min-h-[36px] rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer ${
                         loginMethod === 'otp'
                           ? 'bg-white text-black'
                           : 'text-zinc-400 hover:text-white'
@@ -1382,7 +1628,7 @@ export default function App() {
                         setLoginMethod('password');
                         setAuthError('');
                       }}
-                      className={`min-h-[36px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      className={`min-h-[36px] rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer ${
                         loginMethod === 'password'
                           ? 'bg-white text-black'
                           : 'text-zinc-400 hover:text-white'
@@ -1390,9 +1636,104 @@ export default function App() {
                     >
                       Password
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMethod('pin');
+                        setAuthError('');
+                      }}
+                      className={`min-h-[36px] rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer ${
+                        loginMethod === 'pin'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      PIN Login
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMethod('account');
+                        setAuthError('');
+                      }}
+                      className={`min-h-[36px] rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer ${
+                        loginMethod === 'account'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      Account / ID
+                    </button>
                   </div>
 
-                  {loginMethod === 'account' ? (
+                  {loginMethod === 'pin' ? (
+                    <form onSubmit={handlePinLogin} className="space-y-4">
+                      <p className="text-xs text-zinc-400 leading-relaxed">
+                        Sign in instantly with your saved Username &amp; PIN. Restores your cloud tokens and cached batches without OTP.
+                      </p>
+
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          Username
+                        </label>
+                        <div className="relative">
+                          <User className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={pinUsername}
+                            onChange={(e) => {
+                              setPinUsername(e.target.value);
+                              if (authError) setAuthError('');
+                            }}
+                            placeholder="Enter saved username"
+                            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-white/40"
+                            autoFocus
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                          PIN
+                        </label>
+                        <div className="relative">
+                          <KeyRound className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="password"
+                            maxLength={16}
+                            value={pinCode}
+                            onChange={(e) => {
+                              setPinCode(e.target.value);
+                              if (authError) setAuthError('');
+                            }}
+                            placeholder="Enter 4–16 character PIN"
+                            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0d0d10] border border-white/15 text-white placeholder-zinc-500 text-sm font-mono tracking-wider focus:outline-none focus:border-white/40"
+                          />
+                        </div>
+                      </div>
+
+                      {authError && (
+                        <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
+                          {authError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={authLoading || pinUsername.trim().length < 2 || pinCode.trim().length < 4}
+                        className="w-full btn-white-primary py-3 px-5 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                      >
+                        {authLoading ? (
+                          <div className="w-4 h-4 border-2 border-black/30 border-t-black rounded-full animate-spin" />
+                        ) : (
+                          <>
+                            <KeyRound className="w-4 h-4" />
+                            <span>Sign In with PIN</span>
+                          </>
+                        )}
+                      </button>
+                    </form>
+                  ) : loginMethod === 'account' ? (
                     <form onSubmit={handleAccountLogin} className="space-y-4">
                       <p className="text-xs text-zinc-400 leading-relaxed">
                         Sign in with your User ID, Student Account, phone, or email. A session token and user ID are generated automatically.
@@ -1813,6 +2154,17 @@ export default function App() {
               </div>
             )}
 
+            {syncingBatches && (
+              <div className="p-3.5 rounded-2xl bg-[#141108] border border-amber-500/30 flex items-center justify-between gap-3 text-xs text-amber-200">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                  <span className="truncate">
+                    {syncStatusText || 'Caching batch folders, lectures & PDFs in background... You can open any batch right now.'}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {coursesError && (
               <div className="p-4 rounded-2xl bg-rose-950/30 border border-rose-500/30 flex items-center justify-between gap-3 text-xs sm:text-sm text-rose-200">
                 <div className="flex items-center gap-2">
@@ -1877,11 +2229,11 @@ export default function App() {
             detailData={courseDetail}
             loading={loadingDetail}
             detailError={detailError}
-            onRetryDetail={() => handleOpenCourse(selectedCourse)}
+            onRetryDetail={() => handleOpenCourse(selectedCourse, { pushHistory: false, refresh: true })}
             loadingFolder={loadingFolder}
             folderError={folderError}
-            onOpenFolder={handleOpenFolder}
-            onRetryFolder={handleOpenFolder}
+            onOpenFolder={(node) => handleOpenFolder(node, false)}
+            onRetryFolder={(node) => handleOpenFolder(node, true)}
             onBack={() => navigateToHome()}
             isSaved={savedCourses.some(sc => sc.id === selectedCourse.id)}
             onToggleSave={handleToggleSave}
